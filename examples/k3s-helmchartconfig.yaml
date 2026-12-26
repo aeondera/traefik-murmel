@@ -14,7 +14,7 @@ spec:
       plugins:
         murmel:
           moduleName: github.com/aeondera/traefik-murmel
-          version: v0.2.3
+          version: v0.3.0
     # Already the chart default, stated because murmel depends on it: with
     # zero endpoints the router must still exist, or Traefik answers 404
     # before the middleware ever runs.
