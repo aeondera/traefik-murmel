@@ -309,7 +309,21 @@ setup() {
   "${k3d}" kubeconfig get "${cluster}" >"${KUBECONFIG}"
   # Imported, not pulled: the server image exists only here, and whoami
   # should not spend a cold start on an image pull.
-  "${k3d}" image import -c "${cluster}" "${work}/images.tar"
+  #
+  # With ctr in the node rather than `k3d image import`: that one imports
+  # all platforms, and a tarball saved by a Docker with the containerd image
+  # store (GitHub's runners) names blobs of other platforms and of build
+  # attestations that it does not contain. It then fails with "content
+  # digest not found" and still reports success. Without --all-platforms
+  # ctr takes the node's platform and ignores the rest.
+  local node="k3d-${cluster}-server-0" image
+  docker exec -i "${node}" ctr -n k8s.io images import - <"${work}/images.tar" >/dev/null
+  local present
+  present="$(docker exec "${node}" ctr -n k8s.io images ls -q)"
+  for image in "${server_image}" "${WHOAMI_IMAGE}"; do
+    grep -q "${image}\$" <<<"${present}" ||
+      fail "image ${image} is not in the cluster after the import; in the node: ${present//$'\n'/ }"
+  done
 
   log "deploying the server (test/e2e over deploy/)"
   kubectl apply -k "${repo}/test/e2e" >/dev/null
