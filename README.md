@@ -5,7 +5,6 @@
 <p align="center">
   <a href="https://github.com/aeondera/traefik-murmel/actions/workflows/ci.yml"><img src="https://github.com/aeondera/traefik-murmel/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/aeondera/traefik-murmel/tags"><img src="https://img.shields.io/github/v/tag/aeondera/traefik-murmel?sort=semver&label=version" alt="Version"></a>
-  <a href="https://goreportcard.com/report/github.com/aeondera/traefik-murmel"><img src="https://goreportcard.com/badge/github.com/aeondera/traefik-murmel" alt="Go Report Card"></a>
   <a href="server/go.mod"><img src="https://img.shields.io/github/go-mod/go-version/aeondera/traefik-murmel?filename=server%2Fgo.mod&label=server%20Go" alt="Go version of the server"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/aeondera/traefik-murmel" alt="License"></a>
 </p>
