@@ -185,8 +185,10 @@ or list it under `middlewares` in an IngressRoute. A complete example with
   refuses (403) unless that Deployment carries `traefik-murmel.aeondera.io/enabled=true`.
 - `POST /v1/wake` has no authentication. It can only wake labelled
   Deployments, never scale anything down, and is meant to be reachable from
-  inside the cluster only. Add a NetworkPolicy that lets only Traefik in if
-  that matters in your cluster.
+  inside the cluster only. [`examples/networkpolicy.yaml`](examples/networkpolicy.yaml)
+  lets only Traefik in; adapt its selectors if Traefik does not run in
+  `kube-system`. Requests with a namespace or name that is not a valid
+  Kubernetes name are refused (400).
 - To narrow RBAC, swap the ClusterRole for per-namespace Roles. The reaper
   still needs cluster-wide `list` on Deployments.
 

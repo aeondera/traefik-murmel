@@ -1,0 +1,39 @@
+# Only Traefik may call the murmel server.
+#
+# POST /v1/wake has no authentication. It can only wake labelled
+# Deployments, but anyone who reaches it can keep them awake. This policy
+# admits traffic on 8080 from Traefik's pods and nothing else.
+#
+# Written for k3s, which runs Traefik in kube-system with the label
+# app.kubernetes.io/name=traefik. If yours runs elsewhere, change the
+# namespace name in namespaceSelector and the labels in podSelector to match
+# (kubectl get pods -A -l app.kubernetes.io/name=traefik --show-labels).
+#
+# Not part of deploy/: a NetworkPolicy only works with a CNI that enforces it
+# (k3s' bundled flannel does, through its embedded network policy
+# controller), and getting the selectors wrong cuts Traefik off, which makes
+# every sleeping Deployment unreachable until fixed.
+#
+# Kubelet probes are not affected: they come from the node, which a
+# NetworkPolicy does not filter.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: traefik-murmel
+  namespace: traefik-murmel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: traefik-murmel
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8080
