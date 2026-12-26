@@ -289,7 +289,20 @@ go run github.com/traefik/yaegi/cmd/yaegi@v0.16.3 test -v .      # plugin, inter
 scripts/yaegi-smoke.sh                                           # plugin, loaded like Traefik does (Yaegi v2, restricted)
 (cd server && go test -race ./...)                               # server
 docker build -t traefik-murmel .                                 # server image
+scripts/e2e.sh                                                   # end to end, in a throwaway k3d cluster
 ```
+
+`make check` runs all of these except the image build and the end-to-end
+test, plus formatting and lint with [golangci-lint](https://golangci-lint.run)
+v2 (`make lint`). `make hooks` runs the lint before every commit, and
+`make help` lists the rest.
+
+`scripts/e2e.sh` needs a running Docker daemon, `kubectl` and `curl`; it
+fetches a pinned k3d itself. It builds the server image, deploys `deploy/`,
+loads the plugin from the checkout into the Traefik that k3s ships, runs
+cold starts, idle and opt-in scenarios, and deletes the cluster again
+(about 3 to 5 minutes). Traefik is published on port 28080, `E2E_HTTP_PORT`
+changes it; `E2E_KEEP=1` keeps the cluster for debugging.
 
 The plugin runs in Traefik's Yaegi interpreter, not as compiled Go: standard
 library only, no `embed`, no `unsafe`, no goroutines that outlive the requests

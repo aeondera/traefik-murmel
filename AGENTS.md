@@ -71,7 +71,14 @@ scripts/yaegi-smoke.sh                                        # Yaegi v2, restri
 
 # server
 (cd server && gofmt -l . && go vet ./... && go test -race -count=1 ./...)
+
+# both, in a real Traefik (needs a Docker daemon, kubectl, curl; ~5 min)
+scripts/e2e.sh
 ```
+
+Run `scripts/e2e.sh` when the plugin's request handling, the server's
+scaling, or anything in `deploy/` or `test/e2e/` changes. Without a Docker
+daemon, say so; CI runs it on every pull request.
 
 All of them, every time the plugin changes. The two Yaegi runs are the ones
 that count for the plugin; report it plainly if one could not be run.

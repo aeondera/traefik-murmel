@@ -13,6 +13,8 @@ jobs:
   plugin:
     name: plugin (Go + Yaegi)
     runs-on: ubuntu-latest
+    # A hang under Yaegi should fail in minutes, not run into the 6h default.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -36,6 +38,7 @@ jobs:
 
   server:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: server
@@ -49,9 +52,37 @@ jobs:
       - run: go vet ./...
       - run: go test -race -count=1 ./...
 
-  image:
-    needs: [plugin, server]
+  # Formatting and lint for both modules, as `make lint` runs them locally.
+  # golangci-lint is built from source at a pinned version, verified by the
+  # Go checksum database. Keep the version in step with .golangci.yml (v2).
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+      - run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+      - run: make lint
+
+  # The plugin inside a real Traefik (the one k3s ships) together with the
+  # server image and the manifests, in a throwaway k3d cluster. Needs only
+  # Docker, kubectl and curl, which the runner has; the script downloads k3d
+  # at a pinned version and checks its checksum. Runs on every event of this
+  # workflow, tags included, because the image job waits for it.
+  e2e:
+    name: e2e (k3d)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: scripts/e2e.sh
+
+  image:
+    needs: [lint, plugin, server, e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write

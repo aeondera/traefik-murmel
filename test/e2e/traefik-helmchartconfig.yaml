@@ -1,0 +1,55 @@
+# The Traefik that ships with k3s, for scripts/e2e.sh: the plugin is loaded
+# from this checkout as a local plugin instead of being downloaded.
+#
+# The source comes from the ConfigMap murmel-plugin-src, which the script
+# creates from the checkout before applying this. A ConfigMap rather than a
+# hostPath: it reaches the pod the same way on every container runtime and
+# host OS, without depending on how the host directory is shared into the
+# k3d node container.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    # Stated, not inherited: the plugin must run under the Traefik version
+    # the Yaegi versions in .github/workflows/ci.yml stand for (Traefik 3.8).
+    # It is the image the pinned k3s release ships (manifests/traefik.yaml),
+    # so nothing extra is pulled; bump it together with K3S_IMAGE in
+    # scripts/e2e.sh and the Yaegi versions.
+    image:
+      repository: rancher/mirrored-library-traefik
+      tag: "3.8.1"
+    experimental:
+      abortOnPluginFailure: true
+      localPlugins:
+        murmel:
+          type: localPath
+          moduleName: github.com/aeondera/traefik-murmel
+          # Traefik resolves local plugins from ./plugins-local/src/<module>,
+          # relative to its working directory, which is / in the image.
+          mountPath: /plugins-local/src/github.com/aeondera/traefik-murmel
+          volumeName: murmel-src
+    deployment:
+      additionalVolumes:
+        - name: murmel-src
+          configMap:
+            name: murmel-plugin-src
+    providers:
+      # murmel depends on it: without it a Service with no endpoints has no
+      # router and Traefik answers 404 before the middleware runs.
+      kubernetesIngress:
+        allowEmptyServices: true
+      kubernetesCRD:
+        allowEmptyServices: true
+    additionalArguments:
+      # Traefik applies a new configuration at most this often (default 2s).
+      # A longer pause widens the gap between a woken pod turning ready and
+      # Traefik knowing its endpoint, which is when Traefik answers its own
+      # 503. The cold start scenarios then hit that gap on every run instead
+      # of by chance.
+      - --providers.providersThrottleDuration=5s
+    logs:
+      access:
+        enabled: true
