@@ -112,3 +112,28 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ steps.meta.outputs.version }}
+
+  # A GitHub release for every version tag, once its image exists. The notes
+  # are the message of the annotated tag, read through the API because
+  # actions/checkout does not keep a tag's annotation.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: create the release from the tag's message
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.sha')"
+          # The first line of the message is the version itself, the title.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq '.message' | tail -n +3 > notes.md; then
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" --notes-file notes.md
+          else
+            # Not an annotated tag: let GitHub list the commits.
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" --generate-notes
+          fi

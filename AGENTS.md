@@ -109,5 +109,9 @@ plugin source at that tag; CI builds the server image from it. The version
 also appears in `server/deploy/kustomization.yaml`, `README.md`,
 `examples/k3s-helmchartconfig.yaml` and `examples/traefik-static.yaml`.
 
+Tag with an annotated tag whose message is the release notes: first line
+the version, then a blank line, then what changed and what users have to
+do. CI turns it into the GitHub release once the image is built.
+
 The Yaegi versions in `ci.yml`, `scripts/yaegi-smoke.sh` and the README
 follow the Traefik version the plugin supports, not the latest release.
