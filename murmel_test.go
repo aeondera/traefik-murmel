@@ -952,3 +952,62 @@ func TestReportIntervalIsLimited(t *testing.T) {
 		}
 	}
 }
+
+func TestBadGatewayAfterWakeupIsHeld(t *testing.T) {
+	// With the Service routed by ClusterIP, Traefik answers 502 while
+	// kube-proxy has not put the new pod behind it: connection refused.
+	calls := 0
+	next := http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls <= 2 {
+			http.Error(rw, "Bad Gateway", http.StatusBadGateway)
+			return
+		}
+		_, _ = rw.Write([]byte("upstream"))
+	})
+	m, _ := newWarmingMurmel(t, next, nil)
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if rec.Code != http.StatusOK || rec.Body.String() != "upstream" || calls != 4 {
+		t.Fatalf("got %d %q after %d calls, want 200 after two probes answered 502, one through, and the request", rec.Code, rec.Body.String(), calls)
+	}
+}
+
+func TestSupersededInstanceAsksClientToRetry(t *testing.T) {
+	// Traefik balances over pod IPs by default and builds a new handler
+	// chain when the endpoint arrives. A request held in the old one can
+	// never get through: its Service stays empty. It must be told to try
+	// again at once rather than wait out blockTimeout for Traefik's 503.
+	next := &traefik{failFor: 1 << 30}
+	m, clock := newWarmingMurmel(t, next, nil)
+	start := clock.fn()()
+
+	reloaded := false
+	wait := m.sleep
+	m.sleep = func(ctx context.Context, d time.Duration) bool {
+		if !reloaded {
+			reloaded = true
+			// What Traefik does on a configuration change.
+			cfg := CreateConfig()
+			cfg.ServerURL, cfg.Namespace, cfg.Deployment = "http://murmel", "monitoring", "grafana"
+			if _, err := New(context.Background(), nextOK, cfg, m.name); err != nil {
+				t.Errorf("New: %v", err)
+			}
+		}
+		return wait(ctx, d)
+	}
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodPost, "payload"))
+
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("got %d with Retry-After %q, want 503 with Retry-After 1", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if held := clock.fn()().Sub(start); held > 5*time.Second {
+		t.Fatalf("held for %s after the reload, want an answer at once", held)
+	}
+	if strings.Contains(next.seen(), "POST") {
+		t.Fatalf("next handler saw %q: the request must not be sent down the old chain", next.seen())
+	}
+}

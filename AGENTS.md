@@ -30,6 +30,12 @@ Code that compiles is not proof that it works. Rules:
   `Header`/`Write`/`WriteHeader`) on its way back into Traefik, which stalls
   streams. That is why the plugin probes with its own `HEAD` request after a
   wakeup instead of catching the response.
+- `m.next` is fixed when the instance is built. With Traefik's default
+  routing a change of a Service's endpoints builds a whole new chain, so a
+  request held since before a wakeup cannot reach the target from the old
+  instance. Do not try to hand it to a newer instance: several routers may
+  share one middleware name, and the request could end up at another
+  Service. The plugin tells the client to retry instead (`superseded`).
 - No `select` in the plugin. Yaegi v0 keeps the channels of a `select`
   statement in one place for all goroutines running it, so concurrent
   requests wait on each other's channels: one gets another's cancellation,

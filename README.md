@@ -38,19 +38,21 @@ binary on `scratch`, with a 48 Mi memory limit.
   - Browsers (`GET` with `Accept: text/html`) get a small waiting page with
     status 503 that reloads itself every few seconds.
   - Everything else (API calls, `curl`, WebSockets) is held until the target
-    is ready, up to `blockTimeout`, then gets a 503 with `Retry-After`.
-- **Just woken**: the pod is ready before Traefik knows its endpoint, and
-  how long Traefik takes differs per cluster (its Kubernetes provider
-  batches changes). So after `settleDelay` the plugin does not guess but
-  asks: it sends a `HEAD` request of its own for the same URL down the
-  chain, and while that is answered 503, requests are held. Browsers get
-  the waiting page again, everything else waits, within the same
-  `blockTimeout` as before. The first probe answered with anything else
-  ends this, and from then on nothing extra is sent. The client's request
-  itself is always passed on untouched, never buffered.
+    is ready, up to `blockTimeout`. What it gets then depends on how Traefik
+    routes to the Service, see [Held requests](#held-requests): by default
+    a 503 with `Retry-After: 1` as soon as the target is up, and the
+    target's own answer on the next attempt.
+- **Just woken**: the pod is ready before requests can reach it, and how
+  long that takes differs per cluster. So after `settleDelay` the plugin
+  does not guess but asks: it sends a `HEAD` request of its own for the same
+  URL down the chain, and while Traefik answers that with 502 or 503,
+  requests are held. Browsers get the waiting page again, everything else
+  waits, within the same `blockTimeout` as before. The first probe answered
+  with anything else ends this, and from then on nothing extra is sent. The
+  client's request itself is always passed on untouched, never buffered.
   - Put murmel **last** in the middleware chain. A middleware between it
     and the service that answers the probe itself (an auth check, say)
-    hides Traefik's 503 from it.
+    hides Traefik's answer from it.
   - A middleware instance that never saw the target starting (another
     router, another Traefik replica) cannot know that it was just woken
     and neither waits nor probes.
@@ -178,13 +180,51 @@ or list it under `middlewares` in an IngressRoute. A complete example with
 | `settleDelay` | `1s` | the least requests are held after the target turns ready. After that the plugin probes until Traefik has the new endpoint |
 | `displayName` | `deployment` | shown on the waiting page |
 
+## Held requests
+
+A request that is held while the target starts cannot, by default, be
+answered by the target. Traefik balances over pod IPs itself and builds a
+new handler chain whenever the endpoints of a Service change. The held
+request still sits in the old chain, whose Service has no server and never
+gets one.
+
+murmel notices when Traefik has built the new chain and answers the held
+request right then with `503` and `Retry-After: 1`, typically a few seconds
+after the pod is ready. The client's next attempt goes through the new
+chain and is served. Browsers never see this: every reload of the waiting
+page is a new request.
+
+For clients that do not retry, or to spare them the round trip, let Traefik
+route to the Service's ClusterIP instead:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: monitoring
+  annotations:
+    traefik.ingress.kubernetes.io/service.nativelb: "true"
+```
+
+With an IngressRoute, set `nativeLB: true` on the service reference. The
+ClusterIP is there from the start, so nothing is rebuilt when the pod comes
+up, and the held request is passed on and answered by the target. What you
+give up for that Service is what Traefik does per pod: its own
+load-balancing strategy, sticky sessions and health checks.
+
+| | first request while asleep | |
+| --- | --- | --- |
+| Browser | waiting page, then the target | either way |
+| Other clients, default routing | held, then `503` with `Retry-After: 1` | the retry is served |
+| Other clients, `nativelb` | held, then the target's answer | |
+
 ## Backend services
 
 murmel works for APIs and other backends too. Even in `auto` mode, API
 clients rarely see the waiting page: it only goes to `GET` requests that
 accept `text/html`. All other requests (`POST`, `Accept: application/json`
-or `*/*`, gRPC, WebSockets) are held until the target is ready, so a client
-just sees a slower first response.
+or `*/*`, gRPC, WebSockets) are held until the target is ready.
 
 For a backend that never serves HTML to people, set `mode: block`:
 
@@ -204,14 +244,18 @@ Things to check:
   and crawlers send `Accept: text/html,…` with `GET`. In `auto` mode they get
   the waiting page and a 503 instead of the real response. `block` rules this
   out.
+- **Retries.** Unless the Service is routed by its ClusterIP, the first
+  request to a sleeping backend ends in a 503 with `Retry-After`, see
+  [Held requests](#held-requests). Clients have to retry on 503, or the
+  Service needs the `nativelb` annotation.
 - **Timeouts.** A held request waits up to `blockTimeout`, then gets a 503
   with `Retry-After` and a plain-text body. Clients should time out later
-  than `blockTimeout`, or they give up first. Clients that retry on 503 and
-  honour `Retry-After` handle a slow cold start best.
-- **The backend's own 503.** Right after a wakeup, the plugin sends `HEAD`
-  probes to the request's URL and holds requests while the probes get a 503
-  (see [How it behaves](#how-it-behaves)). A backend that answers 503 itself
-  while it initialises looks the same as Traefik's 503, so requests are held
+  than `blockTimeout`, or they give up first.
+- **The backend's own 502 or 503.** Right after a wakeup, the plugin sends
+  `HEAD` probes to the request's URL and holds requests while the probes get
+  a 502 or 503 (see [How it behaves](#how-it-behaves)). A backend that
+  answers so itself while it initialises looks the same as Traefik, so
+  requests are held
   until it stops, at most until `blockTimeout`. Other statuses on `HEAD`,
   like 404 or 405, are fine.
 - **`HEAD` reaches the backend.** The probe is a real request to the same

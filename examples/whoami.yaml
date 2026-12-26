@@ -57,6 +57,11 @@ kind: Service
 metadata:
   name: whoami
   namespace: whoami
+  # Optional, for API clients that do not retry: with this annotation the
+  # first request is held and answered by whoami, instead of getting a 503
+  # with Retry-After once whoami is up. See "Held requests" in the README.
+  # annotations:
+  #   traefik.ingress.kubernetes.io/service.nativelb: "true"
 spec:
   selector:
     app: whoami

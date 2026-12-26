@@ -94,6 +94,7 @@ func CreateConfig() *Config {
 type Murmel struct {
 	next   http.Handler
 	name   string
+	gen    int // this instance's number among those built for name, see superseded
 	client *http.Client
 	logger *log.Logger
 
@@ -168,6 +169,14 @@ const (
 	maxReportInterval = 30 * time.Second
 )
 
+// generations counts, per middleware name, the instances built so far. The
+// one thing instances share: it tells an old one that Traefik has built a
+// new handler chain since, see superseded.
+var (
+	generationsMu sync.Mutex
+	generations   = map[string]int{}
+)
+
 // errBackingOff is returned while the server is left alone after a failure.
 var errBackingOff = errors.New("murmel server failed recently, not asking again yet")
 
@@ -221,9 +230,15 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 		reportInterval = limited
 	}
 
+	generationsMu.Lock()
+	generations[name]++
+	gen := generations[name]
+	generationsMu.Unlock()
+
 	return &Murmel{
 		next:            next,
 		name:            name,
+		gen:             gen,
 		client:          &http.Client{Timeout: 5 * time.Second},
 		logger:          logger,
 		wakeURL:         strings.TrimRight(cfg.ServerURL, "/") + "/v1/wake",
@@ -345,22 +360,33 @@ func (m *Murmel) skipServer() bool {
 // forward hands the request to the next handler once the target has
 // settled, and keeps the server informed while the request runs.
 //
-// Right after a wakeup the pod is ready but Traefik may not know its endpoint
-// yet: the Kubernetes provider batches changes, and how long that takes
-// differs per cluster. Rather than guess, the plugin asks. While the instance
-// is warming up (see warmUntil) it sends a HEAD request of its own down the
-// chain before each request, and as long as that is answered 503 the request
-// is held: a browser gets the waiting page again, everything else waits and
-// probes again every retryEvery until giveUp. The first probe answered with
-// anything else ends the warm-up for the instance.
+// Right after a wakeup the pod is ready but the way to it may not be: kube-
+// proxy has to put it behind the ClusterIP, or, where Traefik balances over
+// pod IPs itself, its Kubernetes provider has to deliver the endpoint. How
+// long that takes differs per cluster. Rather than guess, the plugin asks.
+// While the instance is warming up (see warmUntil) it sends a HEAD request of
+// its own down the chain before each request, and as long as that is
+// answered 502 or 503 the request is held: a browser gets the waiting page
+// again, everything else waits and probes again every retryEvery until
+// giveUp. The first probe answered with anything else ends the warm-up for
+// the instance.
 //
 // The request itself always goes to the next handler untouched, with the
 // client's own ResponseWriter. Catching the real response instead would mean
 // wrapping that writer, and one built here loses Flush on its way back into
 // Traefik under Yaegi, which would stall streamed responses.
 //
+// What probing cannot fix: when Traefik balances over pod IPs, which is its
+// default, a new endpoint makes it build a new handler chain. m.next is the
+// old one, whose Service never gets a server, so a request held since before
+// the wakeup cannot be answered from here whatever is done. The plugin
+// notices that it has been superseded and answers 503 with Retry-After at
+// once: the client's next attempt runs through the new chain. Only a Service
+// routed by its ClusterIP (nativeLB, see README) lets a held request through,
+// because its one server is there from the start and nothing is rebuilt.
+//
 // A middleware between this one and the service that answers the probe
-// itself hides Traefik's 503 from it. Put murmel last in the chain.
+// itself hides Traefik's answer from it. Put murmel last in the chain.
 func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.Time) {
 	ctx := req.Context()
 	if !m.settle(ctx) {
@@ -368,7 +394,7 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 	}
 
 	for m.warming() {
-		if m.probe(req) != http.StatusServiceUnavailable {
+		if !notThereYet(m.probe(req)) {
 			m.warmedUp()
 			break
 		}
@@ -377,6 +403,10 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 		}
 		if m.wantsPage(req) {
 			m.servePage(rw)
+			return
+		}
+		if m.superseded() {
+			retryNow(rw)
 			return
 		}
 		if !m.now().Before(giveUp) {
@@ -390,6 +420,32 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 	m.begin()
 	defer m.end()
 	m.next.ServeHTTP(rw, req)
+}
+
+// superseded says whether Traefik has built a newer instance of this
+// middleware, which it does together with a whole new handler chain on every
+// configuration change. Requests still in this instance are then on a chain
+// that no longer follows the Service's endpoints.
+func (m *Murmel) superseded() bool {
+	generationsMu.Lock()
+	defer generationsMu.Unlock()
+	return generations[m.name] != m.gen
+}
+
+// retryNow tells a held client to send the request again. Unlike the 503
+// after blockTimeout this one is good news: the target is up, and a new
+// request will reach it.
+func retryNow(rw http.ResponseWriter) {
+	rw.Header().Set("Retry-After", "1")
+	http.Error(rw, "service has just started, send the request again", http.StatusServiceUnavailable)
+}
+
+// notThereYet says whether a probe was answered the way Traefik answers for
+// a target it cannot reach yet: 503 while it knows no server for the
+// Service, 502 while the ClusterIP refuses the connection because kube-proxy
+// has not put the new pod behind it.
+func notThereYet(status int) bool {
+	return status == http.StatusServiceUnavailable || status == http.StatusBadGateway
 }
 
 // warming says whether the target turned ready a moment ago and no probe has
