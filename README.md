@@ -178,6 +178,45 @@ or list it under `middlewares` in an IngressRoute. A complete example with
 | `settleDelay` | `1s` | the least requests are held after the target turns ready. After that the plugin probes until Traefik has the new endpoint |
 | `displayName` | `deployment` | shown on the waiting page |
 
+## Backend services
+
+murmel works for APIs and other backends too. Even in `auto` mode, API
+clients rarely see the waiting page: it only goes to `GET` requests that
+accept `text/html`. All other requests (`POST`, `Accept: application/json`
+or `*/*`, gRPC, WebSockets) are held until the target is ready, so a client
+just sees a slower first response.
+
+For a backend that never serves HTML to people, set `mode: block`:
+
+```yaml
+spec:
+  plugin:
+    murmel:
+      serverUrl: http://traefik-murmel.traefik-murmel.svc.cluster.local:8080
+      namespace: backend
+      deployment: orders-api
+      mode: block
+```
+
+Things to check:
+
+- **Clients that accept `text/html`.** Some HTTP libraries, webhook senders
+  and crawlers send `Accept: text/html,…` with `GET`. In `auto` mode they get
+  the waiting page and a 503 instead of the real response. `block` rules this
+  out.
+- **Timeouts.** A held request waits up to `blockTimeout`, then gets a 503
+  with `Retry-After` and a plain-text body. Clients should time out later
+  than `blockTimeout`, or they give up first. Clients that retry on 503 and
+  honour `Retry-After` handle a slow cold start best.
+- **The backend's own 503.** Right after a wakeup, the plugin sends `HEAD`
+  probes to the request's URL and holds requests while the probes get a 503
+  (see [How it behaves](#how-it-behaves)). A backend that answers 503 itself
+  while it initialises looks the same as Traefik's 503, so requests are held
+  until it stops, at most until `blockTimeout`. Other statuses on `HEAD`,
+  like 404 or 405, are fine.
+- **`HEAD` reaches the backend.** The probe is a real request to the same
+  path. It must not have side effects.
+
 ## Security notes
 
 - The label decides what may be scaled, not the plugin configuration.
