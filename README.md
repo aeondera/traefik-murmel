@@ -2,6 +2,13 @@
 
 <p align="center"><img src=".assets/logo.png" alt="A comic marmot reaching for glass marbles" width="280"></p>
 
+<p align="center">
+  <a href="https://github.com/aeondera/traefik-murmel/actions/workflows/ci.yml"><img src="https://github.com/aeondera/traefik-murmel/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/aeondera/traefik-murmel/tags"><img src="https://img.shields.io/github/v/tag/aeondera/traefik-murmel?sort=semver&label=version" alt="Version"></a>
+  <a href="https://goreportcard.com/report/github.com/aeondera/traefik-murmel"><img src="https://goreportcard.com/badge/github.com/aeondera/traefik-murmel" alt="Go Report Card"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/aeondera/traefik-murmel" alt="License"></a>
+</p>
+
 Scale-to-zero for Traefik on Kubernetes (built for k3s): a Deployment sleeps
 at zero replicas, wakes on the first request, and goes back to sleep after it
 has been idle for a while.
