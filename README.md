@@ -6,7 +6,7 @@ Scale-to-zero for Traefik on Kubernetes (built for k3s): a Deployment sleeps
 at zero replicas, wakes on the first request, and goes back to sleep after it
 has been idle for a while.
 
-*Murmel* is German for marmot, an animal that is very good at sleeping
+*Murmeltier* is German for marmot, an animal that is very good at sleeping
 through long quiet stretches.
 
 ```
