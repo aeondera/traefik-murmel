@@ -9,7 +9,9 @@
 // anything.
 //
 // The package runs inside Traefik's Yaegi interpreter: standard library only,
-// no goroutines that outlive a request, no embed.
+// no embed, and no goroutine that outlives the requests it serves. Traefik
+// builds new middleware instances on every configuration reload and never
+// tears the old ones down, so a background goroutine per instance would leak.
 package traefik_murmel //nolint:revive,stylecheck // Traefik derives the package name from the import path.
 
 import (
@@ -58,13 +60,17 @@ type Config struct {
 	// RefreshInterval is how often the waiting page reloads itself.
 	RefreshInterval string `json:"refreshInterval,omitempty"`
 	// ReportInterval is the longest the plugin goes without telling the
-	// server that the target is in use. While the target is known to be
-	// ready, requests within this interval pass straight through.
+	// server that the target is in use, also while long-running requests
+	// (WebSockets, streams) are open. While the target is known to be
+	// ready, requests within this interval pass straight through. Kept
+	// between 1s and 30s: the server's shortest idle timeout is one minute
+	// and assumes it hears about a target in use well within that.
 	ReportInterval string `json:"reportInterval,omitempty"`
-	// SettleDelay is how long the plugin waits after the target turned
-	// ready before passing the first request on. The pod is ready before
-	// Traefik has picked up its endpoint; without the delay that first
-	// request gets Traefik's own "no available server".
+	// SettleDelay is the least the plugin holds requests after the target
+	// turned ready from a wakeup. The pod is ready before Traefik has picked
+	// up its endpoint. How long that takes is not known here, so after the
+	// delay the plugin also asks Traefik itself, with a HEAD request, and
+	// holds requests while that still gets Traefik's own 503; see forward.
 	SettleDelay string `json:"settleDelay,omitempty"`
 	// DisplayName is shown on the waiting page. Defaults to Deployment.
 	DisplayName string `json:"displayName,omitempty"`
@@ -101,14 +107,68 @@ type Murmel struct {
 	reportInterval  time.Duration
 	settleDelay     time.Duration
 
-	mu          sync.Mutex
-	ready       bool      // the server's last answer was "ready"
-	starting    bool      // the server has answered "starting" since the last "ready"
-	lastReport  time.Time // last time the server was told about a request
 	pollEvery   time.Duration
+	retryEvery  time.Duration // pause between probes while Traefik still answers 503 after a wakeup
 	now         func() time.Time
+	sleep       func(ctx context.Context, d time.Duration) bool // the settle wait and the pause between probes
 	wakePayload []byte
+
+	mu         sync.Mutex
+	ready      bool      // the server's last answer was "ready"
+	starting   bool      // the server has answered "starting" since the last "ready"
+	readySince time.Time // when "ready" followed "starting"; zero if this instance never saw a wakeup
+	// warmUntil is set at readySince and cleared by the first probe of the
+	// next handler that is not answered 503. Until then, or until this time,
+	// requests are held back: Traefik may not know the new endpoint yet.
+	warmUntil  time.Time
+	lastReport time.Time // last time the server answered about a request
+	call       *wakeCall // the call to the server in progress, shared by everyone who needs an answer
+
+	// After a failed call the server is left alone for failBackoff, and the
+	// failure is logged at most once per failLogEvery.
+	backoffUntil time.Time
+	lastFailLog  time.Time
+	failsSilent  int // failures since lastFailLog that were not logged
+
+	// Requests currently handed to the next handler, and the cancel func of
+	// the goroutine that keeps reporting them. The goroutine only exists
+	// while inflight > 0, so nothing outlives the requests it reports for.
+	inflight   int
+	stopReport context.CancelFunc
+	reporters  sync.WaitGroup // lets tests wait for the reporter to exit
 }
+
+// wakeCall is one call to the server that several requests wait for.
+type wakeCall struct {
+	done   chan struct{}
+	status string
+	err    error
+	// abandoned means the request that made the call went away before it
+	// finished. Its error says nothing about the server; whoever else
+	// waited asks again.
+	abandoned bool
+}
+
+const (
+	// failBackoff is how long requests pass straight through after the
+	// server could not be asked. With the server hanging, every request
+	// would otherwise wait for the client timeout first. It does not apply
+	// while the target is known to be starting; see knownStarting.
+	failBackoff = 5 * time.Second
+	// failLogEvery limits the log line for failures, which would otherwise
+	// repeat for every request of a misconfigured middleware (403, 404).
+	failLogEvery = time.Minute
+
+	// The limits for ReportInterval. Below half the poll interval a report
+	// would be answered from the cached answer without reaching the server.
+	// Above the maximum the server, whose shortest idle timeout is a minute,
+	// could put a target to sleep between two reports.
+	minReportInterval = time.Second
+	maxReportInterval = 30 * time.Second
+)
+
+// errBackingOff is returned while the server is left alone after a failure.
+var errBackingOff = errors.New("murmel server failed recently, not asking again yet")
 
 // New is called by Traefik for every router using the middleware.
 func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.Handler, error) {
@@ -154,11 +214,17 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 		displayName = cfg.Deployment
 	}
 
+	logger := log.New(os.Stdout, "murmel["+name+"] ", log.LstdFlags)
+	if limited := clampDuration(reportInterval, minReportInterval, maxReportInterval); limited != reportInterval {
+		logger.Printf("reportInterval %s is outside %s to %s, using %s", reportInterval, minReportInterval, maxReportInterval, limited)
+		reportInterval = limited
+	}
+
 	return &Murmel{
 		next:            next,
 		name:            name,
 		client:          &http.Client{Timeout: 5 * time.Second},
-		logger:          log.New(os.Stdout, "murmel["+name+"] ", log.LstdFlags),
+		logger:          logger,
 		wakeURL:         strings.TrimRight(cfg.ServerURL, "/") + "/v1/wake",
 		namespace:       cfg.Namespace,
 		deployment:      cfg.Deployment,
@@ -169,7 +235,9 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 		reportInterval:  reportInterval,
 		settleDelay:     settleDelay,
 		pollEvery:       time.Second,
+		retryEvery:      250 * time.Millisecond,
 		now:             time.Now,
+		sleep:           sleepCtx,
 		wakePayload:     payload,
 	}, nil
 }
@@ -188,6 +256,16 @@ func parseDuration(field, value string, fallback time.Duration) (time.Duration, 
 	return d, nil
 }
 
+func clampDuration(d, lowest, highest time.Duration) time.Duration {
+	if d < lowest {
+		return lowest
+	}
+	if d > highest {
+		return highest
+	}
+	return d
+}
+
 // wakeRequest and wakeResponse are the wire format of POST /v1/wake. They are
 // duplicated in the server on purpose: the plugin must not import anything
 // outside the standard library.
@@ -203,37 +281,33 @@ type wakeResponse struct {
 const (
 	statusReady    = "ready"
 	statusStarting = "starting"
-	// statusSettling is not on the wire. wake returns it for the first
-	// "ready" after a "starting", so the caller waits settleDelay first.
-	statusSettling = "settling"
 )
 
 func (m *Murmel) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	if m.recentlyReported() {
-		m.next.ServeHTTP(rw, req)
+	ctx := req.Context()
+	// One budget for everything this request may be held for: the target
+	// starting, and Traefik learning about its endpoint afterwards.
+	giveUp := m.now().Add(m.blockTimeout)
+	if m.skipServer() {
+		m.forward(rw, req, giveUp)
 		return
 	}
 
-	status, err := m.wake(req.Context())
+	status, err := m.poll(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return // the client is gone
+		}
 		// Fail open. With the server unreachable we cannot wake anything,
 		// but if the target happens to be running the request should still
 		// get through; if it is not, Traefik answers 503 for the empty
-		// service on its own.
-		m.logger.Printf("wake %s/%s: %v (passing the request through)", m.namespace, m.deployment, err)
-		m.next.ServeHTTP(rw, req)
+		// service on its own. poll has logged the failure.
+		m.forward(rw, req, giveUp)
 		return
 	}
 
 	if status == statusReady {
-		m.next.ServeHTTP(rw, req)
-		return
-	}
-	if status == statusSettling {
-		if !m.settle(req.Context()) {
-			return
-		}
-		m.next.ServeHTTP(rw, req)
+		m.forward(rw, req, giveUp)
 		return
 	}
 
@@ -242,27 +316,327 @@ func (m *Murmel) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if m.waitReady(req.Context()) && m.settle(req.Context()) {
-		m.next.ServeHTTP(rw, req)
+	if m.waitReady(ctx) {
+		m.forward(rw, req, giveUp)
 		return
 	}
-	if req.Context().Err() != nil {
+	if ctx.Err() != nil {
 		return // the client is gone
 	}
 
-	rw.Header().Set("Retry-After", fmt.Sprintf("%d", int(m.refreshInterval.Seconds()+0.5)))
+	rw.Header().Set("Retry-After", fmt.Sprintf("%d", m.retryAfter()))
 	http.Error(rw, "service is starting, try again shortly", http.StatusServiceUnavailable)
 }
 
-// recentlyReported says whether the target was ready at the last report and
-// that report is younger than reportInterval. Requests within that window
-// skip the server entirely.
-func (m *Murmel) recentlyReported() bool {
+// skipServer says whether a request may go on without asking the server:
+// the target was ready at the last report and that report is younger than
+// reportInterval, or the server failed a moment ago and is left alone.
+func (m *Murmel) skipServer() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.ready && m.now().Sub(m.lastReport) < m.reportInterval
+	now := m.now()
+	if now.Before(m.backoffUntil) {
+		return true
+	}
+	return m.ready && now.Sub(m.lastReport) < m.reportInterval
 }
 
+// forward hands the request to the next handler once the target has
+// settled, and keeps the server informed while the request runs.
+//
+// Right after a wakeup the pod is ready but Traefik may not know its endpoint
+// yet: the Kubernetes provider batches changes, and how long that takes
+// differs per cluster. Rather than guess, the plugin asks. While the instance
+// is warming up (see warmUntil) it sends a HEAD request of its own down the
+// chain before each request, and as long as that is answered 503 the request
+// is held: a browser gets the waiting page again, everything else waits and
+// probes again every retryEvery until giveUp. The first probe answered with
+// anything else ends the warm-up for the instance.
+//
+// The request itself always goes to the next handler untouched, with the
+// client's own ResponseWriter. Catching the real response instead would mean
+// wrapping that writer, and one built here loses Flush on its way back into
+// Traefik under Yaegi, which would stall streamed responses.
+//
+// A middleware between this one and the service that answers the probe
+// itself hides Traefik's 503 from it. Put murmel last in the chain.
+func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.Time) {
+	ctx := req.Context()
+	if !m.settle(ctx) {
+		return // the client is gone
+	}
+
+	for m.warming() {
+		if m.probe(req) != http.StatusServiceUnavailable {
+			m.warmedUp()
+			break
+		}
+		if ctx.Err() != nil {
+			return // the client is gone
+		}
+		if m.wantsPage(req) {
+			m.servePage(rw)
+			return
+		}
+		if !m.now().Before(giveUp) {
+			break // held long enough; let it have Traefik's answer
+		}
+		if !m.sleep(ctx, m.retryEvery) {
+			return // the client is gone
+		}
+	}
+
+	m.begin()
+	defer m.end()
+	m.next.ServeHTTP(rw, req)
+}
+
+// warming says whether the target turned ready a moment ago and no probe has
+// got through this instance yet.
+func (m *Murmel) warming() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.warmUntil.IsZero() && m.now().Before(m.warmUntil)
+}
+
+func (m *Murmel) warmedUp() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.warmUntil = time.Time{}
+}
+
+// probe sends a HEAD request for the same URL to the next handler and
+// returns the status it was answered with. The answer goes nowhere.
+func (m *Murmel) probe(req *http.Request) (status int) {
+	p := req.Clone(req.Context())
+	p.Method = http.MethodHead
+	p.Body = http.NoBody
+	p.ContentLength = 0
+	p.TransferEncoding = nil
+	// Nothing that announces a body or asks to take over the connection.
+	for _, h := range []string{"Content-Length", "Content-Type", "Transfer-Encoding", "Expect", "Upgrade", "Connection"} {
+		p.Header.Del(h)
+	}
+
+	w := &probeWriter{header: http.Header{}}
+	defer func() {
+		// A handler that aborts is no reason to drop the client's request.
+		// Whatever it was, it was not Traefik's 503.
+		if recover() != nil {
+			status = http.StatusOK
+		}
+	}()
+	m.next.ServeHTTP(w, p)
+	if w.status == 0 {
+		return http.StatusOK
+	}
+	return w.status
+}
+
+// probeWriter keeps the status of a response and drops the rest.
+type probeWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *probeWriter) Header() http.Header { return w.header }
+
+func (w *probeWriter) WriteHeader(code int) {
+	if w.status == 0 && code >= 200 {
+		w.status = code
+	}
+}
+
+func (w *probeWriter) Write(b []byte) (int, error) {
+	w.WriteHeader(http.StatusOK)
+	return len(b), nil
+}
+
+// settle holds a request until settleDelay has passed since the target
+// turned ready. That applies to every request in that window, not only to
+// the one that saw "ready" first: wake has already marked the target ready
+// for all the others.
+//
+// Only an instance that saw "starting" knows when the target turned ready.
+// Another router or Traefik replica that first asks once it is ready has no
+// readySince and does not wait.
+func (m *Murmel) settle(ctx context.Context) bool {
+	m.mu.Lock()
+	var wait time.Duration
+	if !m.readySince.IsZero() {
+		wait = m.readySince.Add(m.settleDelay).Sub(m.now())
+	}
+	m.mu.Unlock()
+	if wait <= 0 {
+		return true
+	}
+	return m.sleep(ctx, wait)
+}
+
+// sleepCtx waits d, or less if ctx is done first. It reports whether the
+// full time passed.
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+// begin and end count the requests in the next handler. The first one
+// starts a goroutine that reports activity to the server once per
+// reportInterval; the last one stops it. Without it a WebSocket, a stream or
+// a long download that outlives the idle timeout, with no new requests
+// around it, would look idle and the target would be scaled to zero under
+// it.
+func (m *Murmel) begin() {
+	m.mu.Lock()
+	m.inflight++
+	var ctx context.Context
+	if m.stopReport == nil {
+		c, cancel := context.WithCancel(context.Background())
+		m.stopReport = cancel
+		ctx = c
+		m.reporters.Add(1)
+	}
+	m.mu.Unlock()
+	if ctx != nil {
+		go m.report(ctx)
+	}
+}
+
+func (m *Murmel) end() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.inflight--
+	if m.inflight == 0 && m.stopReport != nil {
+		m.stopReport()
+		m.stopReport = nil
+	}
+}
+
+// report tells the server about the requests in flight whenever
+// reportInterval has passed since the last answer, until ctx is cancelled.
+func (m *Murmel) report(ctx context.Context) {
+	defer m.reporters.Done()
+	for {
+		m.mu.Lock()
+		due := m.lastReport.Add(m.reportInterval).Sub(m.now())
+		m.mu.Unlock()
+		if due <= 0 {
+			_, _ = m.poll(ctx) // failures are handled and logged in poll
+			due = m.reportInterval
+		}
+		// A real timer, not m.sleep: that one is the settle wait, which
+		// tests replace.
+		if !sleepCtx(ctx, due) {
+			return
+		}
+	}
+}
+
+// poll asks the server for the target's state. All requests of this
+// instance share one call: whoever comes while a call is in progress waits
+// for its answer, and an answer younger than half the poll interval is
+// reused, so a hundred held requests do not mean a hundred calls per second.
+// It runs on the requests' own goroutines; there is none of its own.
+func (m *Murmel) poll(ctx context.Context) (string, error) {
+	for {
+		m.mu.Lock()
+		now := m.now()
+		if now.Before(m.backoffUntil) {
+			m.mu.Unlock()
+			return "", errBackingOff
+		}
+		if m.call == nil && !m.lastReport.IsZero() && now.Sub(m.lastReport) < m.pollEvery/2 {
+			status := statusStarting
+			if m.ready {
+				status = statusReady
+			}
+			m.mu.Unlock()
+			return status, nil
+		}
+		if c := m.call; c != nil {
+			m.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-c.done:
+			}
+			if c.abandoned {
+				continue
+			}
+			return c.status, c.err
+		}
+		c := &wakeCall{done: make(chan struct{})}
+		m.call = c
+		m.mu.Unlock()
+
+		status, err := m.wake(ctx)
+
+		m.mu.Lock()
+		m.call = nil
+		var logLine string
+		c.status, c.err = status, err
+		if err != nil {
+			switch {
+			case ctx.Err() != nil:
+				c.abandoned = true
+			case m.knownStarting():
+				// One slow or failed answer does not change what is known:
+				// the target is starting. Passing requests on now would only
+				// send them into Traefik's 503.
+				logLine = m.failed(err, false)
+				c.status = statusStarting
+				c.err = nil
+			default:
+				logLine = m.failed(err, true)
+			}
+		}
+		m.mu.Unlock()
+		close(c.done)
+		if logLine != "" {
+			m.logger.Print(logLine)
+		}
+		return c.status, c.err
+	}
+}
+
+// knownStarting says whether the server's last answer was "starting" and is
+// recent enough to go by when it cannot be asked. After blockTimeout without
+// an answer the plugin stops assuming and fails open again. m.mu must be
+// held.
+func (m *Murmel) knownStarting() bool {
+	return m.starting && !m.lastReport.IsZero() && m.now().Sub(m.lastReport) < m.blockTimeout
+}
+
+// failed notes a failed call and returns the line to log, or "" if one was
+// logged recently. With backoff it also leaves the server alone for
+// failBackoff. m.mu must be held.
+func (m *Murmel) failed(err error, backoff bool) string {
+	now := m.now()
+	what := "target is starting, asking again"
+	if backoff {
+		m.backoffUntil = now.Add(failBackoff)
+		what = fmt.Sprintf("passing requests through for %s", failBackoff)
+	}
+	if !m.lastFailLog.IsZero() && now.Sub(m.lastFailLog) < failLogEvery {
+		m.failsSilent++
+		return ""
+	}
+	line := fmt.Sprintf("wake %s/%s: %v (%s)", m.namespace, m.deployment, err, what)
+	if m.failsSilent > 0 {
+		line += fmt.Sprintf(", %d more failures since the last message", m.failsSilent)
+	}
+	m.lastFailLog = now
+	m.failsSilent = 0
+	return line
+}
+
+// wake makes one call to the server and records its answer.
 func (m *Murmel) wake(ctx context.Context) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, m.wakeURL, bytes.NewReader(m.wakePayload))
 	if err != nil {
@@ -284,36 +658,26 @@ func (m *Murmel) wake(ctx context.Context) (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
 		return "", fmt.Errorf("decoding server response: %w", err)
 	}
+	if body.Status != statusReady && body.Status != statusStarting {
+		return "", fmt.Errorf("unknown status %q", body.Status)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.lastReport = m.now()
-	switch body.Status {
-	case statusReady:
+	now := m.now()
+	m.lastReport = now
+	if body.Status == statusReady {
 		m.ready = true
 		if m.starting {
 			m.starting = false
-			return statusSettling, nil
+			m.readySince = now
+			m.warmUntil = now.Add(m.blockTimeout)
 		}
-	case statusStarting:
+	} else {
 		m.ready = false
 		m.starting = true
-	default:
-		return "", fmt.Errorf("unknown status %q", body.Status)
 	}
 	return body.Status, nil
-}
-
-// settle waits settleDelay, or less if the request is cancelled.
-func (m *Murmel) settle(ctx context.Context) bool {
-	timer := time.NewTimer(m.settleDelay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
 }
 
 // waitReady polls the server until the target is ready, the request is
@@ -330,17 +694,13 @@ func (m *Murmel) waitReady(ctx context.Context) bool {
 		case <-ctx.Done():
 			return false
 		case <-ticker.C:
-			status, err := m.wake(ctx)
-			if err != nil {
-				if ctx.Err() != nil {
-					return false
-				}
-				m.logger.Printf("polling %s/%s: %v", m.namespace, m.deployment, err)
-				continue
-			}
-			if status == statusReady || status == statusSettling {
-				return true
-			}
+		}
+		// Errors are logged in poll. Keep waiting: the target may well be
+		// starting, and passing the request on now would only get it
+		// Traefik's 503.
+		status, err := m.poll(ctx)
+		if err == nil && status == statusReady {
+			return true
 		}
 	}
 }
@@ -361,11 +721,18 @@ func (m *Murmel) wantsPage(req *http.Request) bool {
 	return strings.Contains(req.Header.Get("Accept"), "text/html")
 }
 
-func (m *Murmel) servePage(rw http.ResponseWriter) {
-	refresh := int(m.refreshInterval.Seconds() + 0.5)
-	if refresh < 1 {
-		refresh = 1
+// retryAfter is refreshInterval in whole seconds, at least 1: Retry-After
+// and the refresh meta tag take seconds, and 0 would mean "right now".
+func (m *Murmel) retryAfter() int {
+	s := int(m.refreshInterval.Seconds() + 0.5)
+	if s < 1 {
+		s = 1
 	}
+	return s
+}
+
+func (m *Murmel) servePage(rw http.ResponseWriter) {
+	refresh := m.retryAfter()
 	h := rw.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Cache-Control", "no-store")
