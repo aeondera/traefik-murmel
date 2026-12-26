@@ -28,8 +28,8 @@ more interesting target than it needs to be. The server can scale only
 Deployments that opt in with a label, and through the `scale` subresource
 only.
 
-Both are standard library only. The server image is a single ~7 MB static
-binary on distroless, with a 48 Mi memory limit.
+Both are standard library only. The server image is a single ~8 MB static
+binary on `scratch`, with a 48 Mi memory limit.
 
 ## How it behaves
 
