@@ -700,11 +700,22 @@ func (f *traefik) seen() string {
 // into "ready", on a fake clock that m.sleep moves forward.
 func newWarmingMurmel(t *testing.T, next http.Handler, mutate func(*Config)) (*Murmel, *fakeClock) {
 	t.Helper()
+	return newWarmingMurmelAfter(t, next, mutate, nil)
+}
+
+// newWarmingMurmelAfter is newWarmingMurmel with a hook between building the
+// instance and its first request.
+func newWarmingMurmelAfter(t *testing.T, next http.Handler, mutate func(*Config), built func(m *Murmel)) (*Murmel, *fakeClock) {
+	t.Helper()
 	fake := &fakeServer{startingFor: 1}
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	m := newTestMurmel(t, srv, mutate)
 	m.next = next
+	m.logger = log.New(io.Discard, "", 0)
+	if built != nil {
+		built(m)
+	}
 	clock := newFakeClock()
 	m.now = clock.fn()
 	m.sleep = func(_ context.Context, d time.Duration) bool {
@@ -783,26 +794,50 @@ func TestTraefik503AfterWakeupBrowserGetsPage(t *testing.T) {
 
 func TestTraefik503AfterWakeupGivesUp(t *testing.T) {
 	// Traefik never gets the endpoint. The request is held for blockTimeout
-	// in all and then passed on to get Traefik's answer as it is.
+	// in all and then told to try again by the plugin itself: passing it on
+	// would only get it Traefik's 503, and lose a request that cannot be
+	// repeated.
 	next := &traefik{failFor: 1 << 30}
 	m, clock := newWarmingMurmel(t, next, func(c *Config) { c.BlockTimeout = "2s" })
 	start := clock.fn()()
 
 	rec := httptest.NewRecorder()
-	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	m.ServeHTTP(rec, apiRequest(http.MethodPost, "payload"))
 
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "no available server") {
-		t.Fatalf("got %d %q, want Traefik's 503 handed on", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" || strings.Contains(rec.Body.String(), "no available server") {
+		t.Fatalf("got %d %q with Retry-After %q, want the plugin's own 503 with Retry-After 1", rec.Code, rec.Body.String(), rec.Header().Get("Retry-After"))
 	}
 	if held := clock.fn()().Sub(start); held < 2*time.Second || held > 3*time.Second {
 		t.Fatalf("held for %s, want about the block timeout of 2s", held)
 	}
+	if strings.Contains(next.seen(), "POST") {
+		t.Fatalf("next handler saw %q: the request must not be passed on", next.seen())
+	}
 
 	// The warm-up has run out: the next request is not held at all.
+	clock.add(time.Second)
 	before := len(strings.Fields(next.seen()))
 	m.ServeHTTP(httptest.NewRecorder(), apiRequest(http.MethodGet, ""))
 	if got := len(strings.Fields(next.seen())) - before; got != 1 {
 		t.Fatalf("next handler called %d times after the warm-up, want 1", got)
+	}
+}
+
+func TestHeldRequestIsNotKeptBeyondPatience(t *testing.T) {
+	// The net under the rebuild signal: without it, and with blockTimeout
+	// far away, a held request is still sent away soon after the target is
+	// up instead of sitting in a dead chain.
+	next := &traefik{failFor: 1 << 30}
+	m, clock := newWarmingMurmel(t, next, nil) // blockTimeout 60s
+	start := clock.fn()()
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("got %d with Retry-After %q, want 503 with Retry-After 1", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if held := clock.fn()().Sub(start); held < warmupPatience || held > warmupPatience+time.Second {
+		t.Fatalf("held for %s, want about %s", held, warmupPatience)
 	}
 }
 
@@ -1013,20 +1048,73 @@ func TestSupersededInstanceAsksClientToRetry(t *testing.T) {
 }
 
 func TestSiblingInstanceDoesNotSupersede(t *testing.T) {
-	// Traefik builds several instances with one name in one pass. Built
-	// before the wakeup, they say nothing about a new chain: the request
-	// keeps waiting for Traefik rather than being sent away.
+	// Traefik builds several instances with one name in one pass, before
+	// any request. They say nothing about a new chain: the request keeps
+	// waiting for Traefik rather than being sent away.
 	next := &traefik{failFor: 3}
-	m, _ := newWarmingMurmel(t, next, nil)
-	cfg := CreateConfig()
-	cfg.ServerURL, cfg.Namespace, cfg.Deployment = "http://murmel", "monitoring", "grafana"
-	if _, err := New(context.Background(), nextOK, cfg, m.name); err != nil {
-		t.Fatalf("New: %v", err)
-	}
+	m, _ := newWarmingMurmelAfter(t, next, nil, buildAgain(t))
 
 	rec := httptest.NewRecorder()
 	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
 	if rec.Code != http.StatusOK || rec.Body.String() != "upstream" {
 		t.Fatalf("got %d %q, want the request held and then served", rec.Code, rec.Body.String())
+	}
+}
+
+func TestRebuildBeforeReadyIsSeen(t *testing.T) {
+	// Seen on a cluster: Traefik gets the new endpoint from the same event
+	// as the server and rebuilds its chain before this instance has asked
+	// the server again. The held request must still notice.
+	next := &traefik{failFor: 1 << 30}
+	m, clock := newWarmingMurmel(t, next, nil)
+	start := clock.fn()()
+	buildAgain(t)(m) // after "starting", before this instance sees "ready"
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("got %d with Retry-After %q, want 503 with Retry-After 1", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if held := clock.fn()().Sub(start); held > 2*time.Second {
+		t.Fatalf("held for %s, want an answer as soon as the target is ready", held)
+	}
+}
+
+// buildAgain builds another instance with m's name, as Traefik does for a
+// sibling router or on a configuration change.
+func buildAgain(t *testing.T) func(m *Murmel) {
+	return func(m *Murmel) {
+		t.Helper()
+		cfg := CreateConfig()
+		cfg.ServerURL, cfg.Namespace, cfg.Deployment = "http://murmel", "monitoring", "grafana"
+		if _, err := New(context.Background(), nextOK, cfg, m.name); err != nil {
+			t.Fatalf("New: %v", err)
+		}
+	}
+}
+
+func TestHangingProbeCountsAsNotThereYet(t *testing.T) {
+	// A probe whose connection attempt goes unanswered must not hold the
+	// request for Traefik's dial timeout. It is cut off and sent again.
+	calls := 0
+	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		calls++
+		if calls == 1 {
+			<-req.Context().Done() // hangs until the probe gives up
+			rw.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		_, _ = rw.Write([]byte("upstream"))
+	})
+	m, _ := newWarmingMurmel(t, next, nil)
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if rec.Code != http.StatusOK || rec.Body.String() != "upstream" || calls != 3 {
+		t.Fatalf("got %d %q after %d calls, want 200 after the hung probe, a second probe and the request", rec.Code, rec.Body.String(), calls)
+	}
+	if took := time.Since(start); took > probeTimeout+3*time.Second {
+		t.Fatalf("took %s, want the hung probe cut off after %s", took, probeTimeout)
 	}
 }

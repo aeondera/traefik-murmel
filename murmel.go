@@ -121,11 +121,14 @@ type Murmel struct {
 	// next handler that is not answered 503. Until then, or until this time,
 	// requests are held back: Traefik may not know the new endpoint yet.
 	warmUntil time.Time
-	// readyGen is how many instances had been built for this middleware
-	// name when the target turned ready, see superseded.
-	readyGen   int
-	lastReport time.Time // last time the server answered about a request
-	call       *wakeCall // the call to the server in progress, shared by everyone who needs an answer
+	// startGen is how many instances had been built for this middleware
+	// name when the target was first seen starting, see superseded.
+	startGen int
+	// retryLogged is the readySince for which a "try again" answer has been
+	// logged, to log it once per wakeup and not once per held request.
+	retryLogged time.Time
+	lastReport  time.Time // last time the server answered about a request
+	call        *wakeCall // the call to the server in progress, shared by everyone who needs an answer
 
 	// After a failed call the server is left alone for failBackoff, and the
 	// failure is logged at most once per failLogEvery.
@@ -169,6 +172,17 @@ const (
 	// could put a target to sleep between two reports.
 	minReportInterval = time.Second
 	maxReportInterval = 30 * time.Second
+
+	// warmupPatience is how long after the target turned ready a held
+	// request keeps probing before it is told to try again. It is the net
+	// under superseded: if that signal does not arrive, the request must
+	// still not sit in a dead chain for the rest of blockTimeout. With the
+	// Service routed by its ClusterIP the probes get through well within
+	// it.
+	warmupPatience = 5 * time.Second
+
+	// probeTimeout bounds one probe after a wakeup, see probe.
+	probeTimeout = 2 * time.Second
 )
 
 // generations counts, per middleware name, the instances built so far. The
@@ -381,8 +395,9 @@ func (m *Murmel) skipServer() bool {
 // default, a new endpoint makes it build a new handler chain. m.next is the
 // old one, whose Service never gets a server, so a request held since before
 // the wakeup cannot be answered from here whatever is done. The plugin
-// notices that it has been superseded and answers 503 with Retry-After at
-// once: the client's next attempt runs through the new chain. Only a Service
+// notices that it has been superseded, or at the latest after
+// warmupPatience, and answers 503 with Retry-After itself: the client's next
+// attempt runs through the new chain. Only a Service
 // routed by its ClusterIP (nativeLB, see README) lets a held request through,
 // because its one server is there from the start and nothing is rebuilt.
 //
@@ -394,7 +409,10 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 		return // the client is gone
 	}
 
-	for m.warming() {
+	// Whether to probe is decided once. A request that has started probing
+	// leaves the loop with an answer to its own probe or is sent away; it
+	// does not fall through to the next handler because time ran out.
+	for probing := m.warming(); probing; {
 		if !notThereYet(m.probe(req)) {
 			m.warmedUp()
 			break
@@ -406,12 +424,9 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 			m.servePage(rw)
 			return
 		}
-		if m.superseded() {
-			retryNow(rw)
+		if why := m.hopeless(giveUp); why != "" {
+			m.retryNow(rw, why)
 			return
-		}
-		if !m.now().Before(giveUp) {
-			break // held long enough; let it have Traefik's answer
 		}
 		if !m.sleep(ctx, m.retryEvery) {
 			return // the client is gone
@@ -423,27 +438,54 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 	m.next.ServeHTTP(rw, req)
 }
 
-// superseded says whether Traefik has built another instance of this
-// middleware since the target turned ready, which it does together with a
-// whole new handler chain on every configuration change, such as the one
-// that brings the new endpoint. Requests still in this instance are then on
-// a chain that no longer follows the Service's endpoints.
-//
-// Counted from the wakeup, not from this instance's own birth: Traefik
-// builds several instances with one name in a single pass (one per router
-// and entry point), and those siblings supersede nothing.
-func (m *Murmel) superseded() bool {
+// hopeless says why a request whose probe just failed should stop waiting
+// in this instance, or "" if it should probe again.
+func (m *Murmel) hopeless(giveUp time.Time) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	generationsMu.Lock()
-	defer generationsMu.Unlock()
-	return generations[m.name] != m.readyGen
+	now := m.now()
+	switch {
+	case m.superseded():
+		return "Traefik has built a new handler chain"
+	case now.Sub(m.readySince) >= warmupPatience:
+		return fmt.Sprintf("Traefik cannot reach it %s after it turned ready", warmupPatience)
+	case !now.Before(giveUp):
+		return "blockTimeout has passed"
+	}
+	return ""
 }
 
-// retryNow tells a held client to send the request again. Unlike the 503
-// after blockTimeout this one is good news: the target is up, and a new
-// request will reach it.
-func retryNow(rw http.ResponseWriter) {
+// superseded says whether Traefik has built another instance of this
+// middleware since the target was seen starting, which it does together with
+// a whole new handler chain on every configuration change, such as the one
+// that brings the new endpoint. Requests still in this instance are then on
+// a chain that no longer follows the Service's endpoints. m.mu must be held.
+//
+// Counted from "starting", not from this instance's own birth: Traefik
+// builds several instances with one name in a single pass (one per router
+// and entry point), and those siblings supersede nothing. And not from
+// "ready" either: Traefik learns about the new endpoint from the same event
+// as the server and often rebuilds before this instance has asked again.
+func (m *Murmel) superseded() bool {
+	generationsMu.Lock()
+	defer generationsMu.Unlock()
+	return generations[m.name] != m.startGen
+}
+
+// retryNow tells a held client to send the request again, rather than pass
+// it down a chain that would only get it Traefik's own 503. Unlike the 503
+// after blockTimeout while starting this one is good news: the target is up,
+// and a new request runs through Traefik's current chain.
+func (m *Murmel) retryNow(rw http.ResponseWriter, why string) {
+	m.mu.Lock()
+	logIt := !m.retryLogged.Equal(m.readySince)
+	m.retryLogged = m.readySince
+	m.mu.Unlock()
+	if logIt {
+		m.logger.Printf("%s/%s is up, but %s: asking held clients to send the request again (Retry-After: 1). "+
+			"Route the Service by its ClusterIP (nativeLB) to have held requests served",
+			m.namespace, m.deployment, why)
+	}
 	rw.Header().Set("Retry-After", "1")
 	http.Error(rw, "service has just started, send the request again", http.StatusServiceUnavailable)
 }
@@ -472,8 +514,15 @@ func (m *Murmel) warmedUp() {
 
 // probe sends a HEAD request for the same URL to the next handler and
 // returns the status it was answered with. The answer goes nowhere.
+//
+// A probe gets probeTimeout. Seen with a Service routed by its ClusterIP: a
+// connection attempt made in the moment kube-proxy swaps its rules for the
+// new pod can go unanswered, and Traefik waits 30 seconds for it. A probe
+// that takes that long counts as "not there yet" and is sent again.
 func (m *Murmel) probe(req *http.Request) (status int) {
-	p := req.Clone(req.Context())
+	ctx, cancel := context.WithTimeout(req.Context(), probeTimeout)
+	defer cancel()
+	p := req.Clone(ctx)
 	p.Method = http.MethodHead
 	p.Body = http.NoBody
 	p.ContentLength = 0
@@ -492,6 +541,9 @@ func (m *Murmel) probe(req *http.Request) (status int) {
 		}
 	}()
 	m.next.ServeHTTP(w, p)
+	if ctx.Err() != nil && req.Context().Err() == nil {
+		return http.StatusServiceUnavailable // timed out
+	}
 	if w.status == 0 {
 		return http.StatusOK
 	}
@@ -750,12 +802,15 @@ func (m *Murmel) wake(ctx context.Context) (string, error) {
 			m.starting = false
 			m.readySince = now
 			m.warmUntil = now.Add(m.blockTimeout)
-			generationsMu.Lock()
-			m.readyGen = generations[m.name]
-			generationsMu.Unlock()
+			m.logger.Printf("%s/%s is ready, checking that Traefik can reach it", m.namespace, m.deployment)
 		}
 	} else {
 		m.ready = false
+		if !m.starting {
+			generationsMu.Lock()
+			m.startGen = generations[m.name]
+			generationsMu.Unlock()
+		}
 		m.starting = true
 	}
 	return body.Status, nil

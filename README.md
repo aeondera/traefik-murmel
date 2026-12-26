@@ -189,10 +189,13 @@ request still sits in the old chain, whose Service has no server and never
 gets one.
 
 murmel notices when Traefik has built the new chain and answers the held
-request right then with `503` and `Retry-After: 1`, typically a few seconds
-after the pod is ready. The client's next attempt goes through the new
-chain and is served. Browsers never see this: every reload of the waiting
-page is a new request.
+request right then with `503` and `Retry-After: 1`, as a rule the moment
+the pod is ready and at the latest five seconds after. The client's next
+attempt goes through the new chain and is served. Browsers never see this:
+every reload of the waiting page is a new request. murmel never passes a
+held request down the old chain, so a request that cannot be repeated, a
+`POST` say, is not lost to Traefik's own 503. The plugin logs one line per
+wakeup when it sends clients away like this.
 
 For clients that do not retry, or to spare them the round trip, let Traefik
 route to the Service's ClusterIP instead:
