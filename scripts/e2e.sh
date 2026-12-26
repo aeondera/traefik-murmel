@@ -390,13 +390,13 @@ scenario_cold_start_api() {
   fi
   [ "${code}" = 503 ] ||
     fail "cold start, API client: the first request got ${code} after ${held}s, expected 200 or a 503 to retry; body: $(snippet "${body}")"
-  grep -qi '^retry-after: *1[[:space:]]*$' "${headers}" ||
-    fail "cold start, API client: 503 after ${held}s without 'Retry-After: 1'; headers: $(snippet "${headers}") body: $(snippet "${body}")"
+  grep -qi '^retry-after: *[1-3][[:space:]]*$' "${headers}" ||
+    fail "cold start, API client: 503 after ${held}s without a Retry-After of 1 to 3 seconds; headers: $(snippet "${headers}") body: $(snippet "${body}")"
   ! grep -q 'no available server' "${body}" ||
     fail "cold start, API client: Traefik's own 503 reached the client after ${held}s"
   [ "${held}" -lt 30 ] ||
     fail "cold start, API client: held for ${held}s before the 503, expected it as soon as the target was up"
-  sleep 1 # Retry-After
+  sleep 3 # the longest Retry-After
   code="$(request "${body}" -H "Host: ${name}.example.com" -H 'Accept: application/json' "${base}/")"
   { [ "${code}" = 200 ] && is_whoami "${body}"; } ||
     fail "cold start, API client: the retry got ${code}, expected 200 from whoami; body: $(snippet "${body}")"

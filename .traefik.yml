@@ -19,3 +19,4 @@ testData:
   refreshInterval: 3s
   reportInterval: 10s
   settleDelay: 1s
+  maxHeld: 100

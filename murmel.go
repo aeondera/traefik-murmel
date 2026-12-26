@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"html"
 	"log"
+	"math/rand"
 	"net/http"
 	"os"
 	"strings"
@@ -74,6 +75,11 @@ type Config struct {
 	SettleDelay string `json:"settleDelay,omitempty"`
 	// DisplayName is shown on the waiting page. Defaults to Deployment.
 	DisplayName string `json:"displayName,omitempty"`
+	// MaxHeld is how many requests one middleware instance holds at a time
+	// while the target starts. Each takes a connection in Traefik for up to
+	// BlockTimeout; further ones are sent away at once with a 503 and
+	// Retry-After. The waiting page is not held and does not count.
+	MaxHeld int `json:"maxHeld,omitempty"`
 }
 
 // CreateConfig returns the defaults. Traefik calls it before decoding the
@@ -85,6 +91,7 @@ func CreateConfig() *Config {
 		RefreshInterval: "3s",
 		ReportInterval:  "10s",
 		SettleDelay:     "1s",
+		MaxHeld:         defaultMaxHeld,
 	}
 }
 
@@ -106,12 +113,14 @@ type Murmel struct {
 	refreshInterval time.Duration
 	reportInterval  time.Duration
 	settleDelay     time.Duration
+	maxHeld         int
 
 	pollEvery   time.Duration
 	retryEvery  time.Duration // pause between probes while Traefik still answers 503 after a wakeup
 	now         func() time.Time
 	sleep       func(ctx context.Context, d time.Duration) bool // the settle wait and the pause between probes
 	wakePayload []byte
+	jitter      func(n int) int // a number in [0, n), to spread clients that are told to come back
 
 	mu         sync.Mutex
 	ready      bool      // the server's last answer was "ready"
@@ -139,6 +148,10 @@ type Murmel struct {
 	// Requests currently handed to the next handler, and the cancel func of
 	// the goroutine that keeps reporting them. The goroutine only exists
 	// while inflight > 0, so nothing outlives the requests it reports for.
+	// held counts the requests waiting for the target, up to maxHeld.
+	held        int
+	lastHeldLog time.Time
+
 	inflight   int
 	stopReport context.CancelFunc
 	reporters  sync.WaitGroup // lets tests wait for the reporter to exit
@@ -183,6 +196,14 @@ const (
 
 	// probeTimeout bounds one probe after a wakeup, see probe.
 	probeTimeout = 2 * time.Second
+
+	defaultMaxHeld = 100
+
+	// retrySpread is over how many seconds clients that are sent away are
+	// spread by their Retry-After. Everything held is released in the same
+	// moment, and without it all of it would come back in the same moment
+	// too, onto a pod that has only just started.
+	retrySpread = 3
 )
 
 // generations counts, per middleware name, the instances built so far. The
@@ -231,6 +252,14 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 		return nil, err
 	}
 
+	maxHeld := cfg.MaxHeld
+	if maxHeld < 0 {
+		return nil, fmt.Errorf("murmel: maxHeld must not be negative, got %d", maxHeld)
+	}
+	if maxHeld == 0 {
+		maxHeld = defaultMaxHeld
+	}
+
 	payload, err := json.Marshal(wakeRequest{Namespace: cfg.Namespace, Name: cfg.Deployment})
 	if err != nil {
 		return nil, err
@@ -265,6 +294,8 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 		refreshInterval: refreshInterval,
 		reportInterval:  reportInterval,
 		settleDelay:     settleDelay,
+		maxHeld:         maxHeld,
+		jitter:          rand.Intn,
 		pollEvery:       time.Second,
 		retryEvery:      250 * time.Millisecond,
 		now:             time.Now,
@@ -347,16 +378,58 @@ func (m *Murmel) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	if m.waitReady(ctx) {
-		m.forward(rw, req, giveUp)
+	if !m.hold() {
+		m.comeBack(rw, m.retryAfter(), "service is starting and many requests are waiting already, try again shortly")
 		return
 	}
-	if ctx.Err() != nil {
-		return // the client is gone
+	ready := m.waitReady(ctx)
+	cleared := ready && m.cleared(rw, req, giveUp)
+	m.release()
+	if cleared {
+		m.pass(rw, req)
+		return
 	}
+	if ready || ctx.Err() != nil {
+		return // answered by cleared, or the client is gone
+	}
+	m.comeBack(rw, m.retryAfter(), "service is starting, try again shortly")
+}
 
-	rw.Header().Set("Retry-After", fmt.Sprintf("%d", m.retryAfter()))
-	http.Error(rw, "service is starting, try again shortly", http.StatusServiceUnavailable)
+// hold counts a request in as held, or refuses if maxHeld are waiting
+// already. Every held request keeps a connection in Traefik for up to
+// blockTimeout, and without a limit a flood of requests for a sleeping
+// target would be kept, all of it, until the target is up.
+func (m *Murmel) hold() bool {
+	m.mu.Lock()
+	if m.held < m.maxHeld {
+		m.held++
+		m.mu.Unlock()
+		return true
+	}
+	now := m.now()
+	logIt := m.lastHeldLog.IsZero() || now.Sub(m.lastHeldLog) >= failLogEvery
+	if logIt {
+		m.lastHeldLog = now
+	}
+	m.mu.Unlock()
+	if logIt {
+		m.logger.Printf("%s/%s is starting and %d requests are held already (maxHeld): sending further ones away with Retry-After",
+			m.namespace, m.deployment, m.maxHeld)
+	}
+	return false
+}
+
+func (m *Murmel) release() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.held--
+}
+
+// comeBack answers 503 with a Retry-After of at least seconds, spread over
+// retrySpread so that the clients sent away together do not return together.
+func (m *Murmel) comeBack(rw http.ResponseWriter, seconds int, message string) {
+	rw.Header().Set("Retry-After", fmt.Sprintf("%d", seconds+m.jitter(retrySpread)))
+	http.Error(rw, message, http.StatusServiceUnavailable)
 }
 
 // skipServer says whether a request may go on without asking the server:
@@ -404,9 +477,17 @@ func (m *Murmel) skipServer() bool {
 // A middleware between this one and the service that answers the probe
 // itself hides Traefik's answer from it. Put murmel last in the chain.
 func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.Time) {
+	if m.cleared(rw, req, giveUp) {
+		m.pass(rw, req)
+	}
+}
+
+// cleared is the part of forward before the next handler: it reports whether
+// the request may go on. If not, it has been answered or the client is gone.
+func (m *Murmel) cleared(rw http.ResponseWriter, req *http.Request, giveUp time.Time) bool {
 	ctx := req.Context()
 	if !m.settle(ctx) {
-		return // the client is gone
+		return false // the client is gone
 	}
 
 	// Whether to probe is decided once. A request that has started probing
@@ -418,21 +499,26 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 			break
 		}
 		if ctx.Err() != nil {
-			return // the client is gone
+			return false // the client is gone
 		}
 		if m.wantsPage(req) {
 			m.servePage(rw)
-			return
+			return false
 		}
 		if why := m.hopeless(giveUp); why != "" {
 			m.retryNow(rw, why)
-			return
+			return false
 		}
 		if !m.sleep(ctx, m.retryEvery) {
-			return // the client is gone
+			return false // the client is gone
 		}
 	}
 
+	return true
+}
+
+// pass runs the next handler and counts the request as in flight meanwhile.
+func (m *Murmel) pass(rw http.ResponseWriter, req *http.Request) {
 	m.begin()
 	defer m.end()
 	m.next.ServeHTTP(rw, req)
@@ -482,12 +568,11 @@ func (m *Murmel) retryNow(rw http.ResponseWriter, why string) {
 	m.retryLogged = m.readySince
 	m.mu.Unlock()
 	if logIt {
-		m.logger.Printf("%s/%s is up, but %s: asking held clients to send the request again (Retry-After: 1). "+
+		m.logger.Printf("%s/%s is up, but %s: asking held clients to send the request again (503 with Retry-After). "+
 			"Route the Service by its ClusterIP (nativeLB) to have held requests served",
 			m.namespace, m.deployment, why)
 	}
-	rw.Header().Set("Retry-After", "1")
-	http.Error(rw, "service has just started, send the request again", http.StatusServiceUnavailable)
+	m.comeBack(rw, 1, "service has just started, send the request again")
 }
 
 // notThereYet says whether a probe was answered the way Traefik answers for

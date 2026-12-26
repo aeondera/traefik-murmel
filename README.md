@@ -40,7 +40,7 @@ binary on `scratch`, with a 48 Mi memory limit.
   - Everything else (API calls, `curl`, WebSockets) is held until the target
     is ready, up to `blockTimeout`. What it gets then depends on how Traefik
     routes to the Service, see [Held requests](#held-requests): by default
-    a 503 with `Retry-After: 1` as soon as the target is up, and the
+    a 503 with a short `Retry-After` as soon as the target is up, and the
     target's own answer on the next attempt.
 - **Just woken**: the pod is ready before requests can reach it, and how
   long that takes differs per cluster. So after `settleDelay` the plugin
@@ -178,6 +178,7 @@ or list it under `middlewares` in an IngressRoute. A complete example with
 | `refreshInterval` | `3s` | reload interval of the waiting page, and `Retry-After` (at least 1s) |
 | `reportInterval` | `10s` | longest gap between activity reports to the server, also for requests that stay open. Limited to 1s–30s |
 | `settleDelay` | `1s` | the least requests are held after the target turns ready. After that the plugin probes until Traefik has the new endpoint |
+| `maxHeld` | `100` | requests held at a time while the target starts. Further ones get a 503 with `Retry-After` at once |
 | `displayName` | `deployment` | shown on the waiting page |
 
 ## Held requests
@@ -189,13 +190,21 @@ request still sits in the old chain, whose Service has no server and never
 gets one.
 
 murmel notices when Traefik has built the new chain and answers the held
-request right then with `503` and `Retry-After: 1`, as a rule the moment
+request right then with `503` and a `Retry-After` of 1 to 3 seconds, as a rule the moment
 the pod is ready and at the latest five seconds after. The client's next
 attempt goes through the new chain and is served. Browsers never see this:
 every reload of the waiting page is a new request. murmel never passes a
 held request down the old chain, so a request that cannot be repeated, a
 `POST` say, is not lost to Traefik's own 503. The plugin logs one line per
 wakeup when it sends clients away like this.
+
+Everything that was held is released in the same moment, onto a pod that
+has only just started. So that the retries do not arrive in the same moment
+too, `Retry-After` differs from client to client. And no more than
+`maxHeld` requests (default 100) are held per middleware at a time, since
+each keeps a connection in Traefik for up to `blockTimeout`: further ones
+get a `503` with `Retry-After` at once. The waiting page is not held and
+does not count.
 
 For clients that do not retry, or to spare them the round trip, let Traefik
 route to the Service's ClusterIP instead:
@@ -219,7 +228,7 @@ load-balancing strategy, sticky sessions and health checks.
 | | first request while asleep | |
 | --- | --- | --- |
 | Browser | waiting page, then the target | either way |
-| Other clients, default routing | held, then `503` with `Retry-After: 1` | the retry is served |
+| Other clients, default routing | held, then `503` with `Retry-After` | the retry is served |
 | Other clients, `nativelb` | held, then the target's answer | |
 
 ## Backend services

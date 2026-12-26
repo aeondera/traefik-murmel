@@ -86,6 +86,7 @@ func newTestMurmel(t *testing.T, srv *httptest.Server, mutate func(*Config)) *Mu
 	m := h.(*Murmel)
 	m.pollEvery = 5 * time.Millisecond
 	m.settleDelay = time.Millisecond
+	m.jitter = func(int) int { return 0 } // Retry-After without the random part
 	return m
 }
 
@@ -229,6 +230,7 @@ func TestConfigValidation(t *testing.T) {
 		"bad duration":  func(c *Config) { c.BlockTimeout = "soon" },
 		"zero duration": func(c *Config) { c.ReportInterval = "0s" },
 		"bad settle":    func(c *Config) { c.SettleDelay = "-1s" },
+		"negative held": func(c *Config) { c.MaxHeld = -1 },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1116,5 +1118,80 @@ func TestHangingProbeCountsAsNotThereYet(t *testing.T) {
 	}
 	if took := time.Since(start); took > probeTimeout+3*time.Second {
 		t.Fatalf("took %s, want the hung probe cut off after %s", took, probeTimeout)
+	}
+}
+
+func TestMaxHeldSendsTheRestAway(t *testing.T) {
+	// Each held request keeps a connection in Traefik. Beyond maxHeld, a
+	// request for a starting target is answered at once and asked to come
+	// back, instead of being kept as well.
+	fake := &fakeServer{starting: true}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	m := newTestMurmel(t, srv, func(c *Config) {
+		c.Mode = ModeBlock
+		c.MaxHeld = 2
+	})
+	m.logger = log.New(io.Discard, "", 0)
+
+	var wg sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+			codes[i] = rec.Code
+		}(i)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		held := m.held
+		m.mu.Unlock()
+		if held == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d requests held, want 2", held)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	for i := 0; i < 3; i++ {
+		rec := httptest.NewRecorder()
+		m.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+			t.Fatalf("request %d over the limit: got %d with Retry-After %q, want 503 at once", i, rec.Code, rec.Header().Get("Retry-After"))
+		}
+	}
+
+	fake.setStarting(false)
+	wg.Wait()
+	for i, c := range codes {
+		if c != http.StatusOK {
+			t.Fatalf("held request %d: got %d, want 200", i, c)
+		}
+	}
+	m.mu.Lock()
+	held := m.held
+	m.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("%d requests still counted as held after all have ended", held)
+	}
+}
+
+func TestRetryAfterIsSpread(t *testing.T) {
+	// Everything held is sent away in the same moment. Retry-After differs
+	// between clients so they do not all return in the same moment.
+	next := &traefik{failFor: 1 << 30}
+	m, _ := newWarmingMurmel(t, next, func(c *Config) { c.BlockTimeout = "2s" })
+	m.jitter = func(n int) int { return n - 1 }
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if got := rec.Header().Get("Retry-After"); got != "3" {
+		t.Fatalf("Retry-After %q, want 3: one second plus the largest spread", got)
 	}
 }
