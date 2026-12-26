@@ -9,7 +9,7 @@
 # namespace name in namespaceSelector and the labels in podSelector to match
 # (kubectl get pods -A -l app.kubernetes.io/name=traefik --show-labels).
 #
-# Not part of deploy/: a NetworkPolicy only works with a CNI that enforces it
+# Not part of server/deploy/: a NetworkPolicy only works with a CNI that enforces it
 # (k3s' bundled flannel does, through its embedded network policy
 # controller), and getting the selectors wrong cuts Traefik off, which makes
 # every sleeping Deployment unreachable until fixed.

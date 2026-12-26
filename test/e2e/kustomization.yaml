@@ -1,12 +1,12 @@
-# The murmel server for scripts/e2e.sh: deploy/ as released, with the image
+# The murmel server for scripts/e2e.sh: server/deploy/ as released, with the image
 # built from this checkout and timings short enough for a test run.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
-  - ../../deploy
+  - ../../server/deploy
 
-# Overrides the release tag pinned in deploy/kustomization.yaml. The image is
+# Overrides the release tag pinned in server/deploy/kustomization.yaml. The image is
 # imported into the cluster by the script and never pulled.
 images:
   - name: ghcr.io/aeondera/traefik-murmel

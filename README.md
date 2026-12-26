@@ -91,7 +91,7 @@ binary on `scratch`, with a 48 Mi memory limit.
 ### 1. The server
 
 ```sh
-kubectl apply -k "github.com/aeondera/traefik-murmel//deploy?ref=v0.2.2"
+kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.2"
 ```
 
 That creates the namespace `traefik-murmel` with the server, its Service, and
@@ -307,7 +307,7 @@ go test -race ./...                                              # plugin
 go run github.com/traefik/yaegi/cmd/yaegi@v0.16.3 test -v .      # plugin, interpreted (Yaegi v0)
 scripts/yaegi-smoke.sh                                           # plugin, loaded like Traefik does (Yaegi v2, restricted)
 (cd server && go test -race ./...)                               # server
-docker build -t traefik-murmel .                                 # server image
+docker build -t traefik-murmel server                            # server image
 scripts/e2e.sh                                                   # end to end, in a throwaway k3d cluster
 ```
 
@@ -317,11 +317,25 @@ v2 (`make lint`). `make hooks` runs the lint before every commit, and
 `make help` lists the rest.
 
 `scripts/e2e.sh` needs a running Docker daemon, `kubectl` and `curl`; it
-fetches a pinned k3d itself. It builds the server image, deploys `deploy/`,
+fetches a pinned k3d itself. It builds the server image, deploys `server/deploy/`,
 loads the plugin from the checkout into the Traefik that k3s ships, runs
 cold starts, idle and opt-in scenarios, and deletes the cluster again
 (about 3 to 5 minutes). Traefik is published on port 28080, `E2E_HTTP_PORT`
 changes it; `E2E_KEEP=1` keeps the cluster for debugging.
+
+### Repository layout
+
+```
+.traefik.yml  go.mod  murmel.go  murmel_test.go   the plugin
+server/                                           the server: Go sources, Dockerfile, deploy/ manifests
+examples/                                         manifests for users to copy
+test/  scripts/  Makefile                         Yaegi smoke test, end-to-end test, tooling
+```
+
+The plugin sits in the repository root because Traefik requires it: a
+plugin loaded by module name and version must have its `go.mod`,
+`.traefik.yml` and sources there. Everything that belongs to the server
+alone is under `server/`.
 
 The plugin runs in Traefik's Yaegi interpreter, not as compiled Go: standard
 library only, no `embed`, no `unsafe`, no goroutines that outlive the requests

@@ -34,7 +34,7 @@ e2e: ## End-to-end test in a real Traefik (needs a Docker daemon)
 	scripts/e2e.sh
 
 image: ## Build the server image
-	docker build -t traefik-murmel .
+	docker build -t traefik-murmel server
 
 hooks: ## Run `make lint` before every commit in this clone
 	git config core.hooksPath .githooks

@@ -1,13 +1,15 @@
-# Builds the murmel server. The plugin is not built: Traefik loads it as
-# source from this repository and interprets it.
+# Builds the murmel server, with this directory as the build context:
+#   docker build -t traefik-murmel server
+# The plugin is not built: Traefik loads it as source from the repository
+# root and interprets it.
 FROM --platform=$BUILDPLATFORM golang:1.27 AS build
 ARG TARGETOS
 ARG TARGETARCH
 ARG VERSION=dev
 WORKDIR /src
-COPY server/go.mod ./
+COPY go.mod ./
 RUN go mod download
-COPY server/ ./
+COPY . ./
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /murmel-server .
 

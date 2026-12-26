@@ -1,7 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# kubectl apply -k "github.com/aeondera/traefik-murmel//deploy?ref=v0.2.2"
+# kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.2"
 resources:
   - server.yaml
 

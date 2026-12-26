@@ -11,9 +11,9 @@ updates:
       actions:
         patterns: ["*"]
 
-  # The golang build image in the Dockerfile.
+  # The golang build image in server/Dockerfile.
   - package-ecosystem: docker
-    directory: /
+    directory: /server
     schedule:
       interval: weekly
 

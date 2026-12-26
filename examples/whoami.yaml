@@ -4,7 +4,7 @@
 #   curl -H 'Host: whoami.example.com' http://<traefik>/      # held, then 200
 #   open http://whoami.example.com/                          # waiting page, then whoami
 #
-# Requires the murmel server (deploy/) and the plugin enabled in Traefik's
+# Requires the murmel server (server/deploy/) and the plugin enabled in Traefik's
 # static configuration (examples/traefik-static.yaml or
 # examples/k3s-helmchartconfig.yaml).
 apiVersion: v1

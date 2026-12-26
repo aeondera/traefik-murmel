@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test: the plugin from this checkout inside a real Traefik (the
-# one k3s ships), the server built from this checkout's Dockerfile, the
-# manifests from deploy/, all in a throwaway k3d cluster.
+# one k3s ships), the server built from this checkout's server/Dockerfile, the
+# manifests from server/deploy/, all in a throwaway k3d cluster.
 #
 # Needs: docker (a running daemon), kubectl, curl. k3d is downloaded at the
 # pinned version below and checked against its checksum unless that version
@@ -288,10 +288,10 @@ setup() {
   fi
   ensure_k3d
 
-  log "building ${server_image} from the Dockerfile"
+  log "building ${server_image} from server/Dockerfile"
   # --load: with a buildx builder of the docker-container driver the image
   # would otherwise stay in the build cache.
-  docker build -q --load -t "${server_image}" --build-arg VERSION=e2e "${repo}" >/dev/null
+  docker build -q --load -t "${server_image}" --build-arg VERSION=e2e "${repo}/server" >/dev/null
   docker pull -q "${WHOAMI_IMAGE}" >/dev/null
   # Through a tarball rather than by name: k3d looks images up by their
   # exact name, which Podman's docker API reports differently.
@@ -325,7 +325,7 @@ setup() {
       fail "image ${image} is not in the cluster after the import; in the node: ${present//$'\n'/ }"
   done
 
-  log "deploying the server (test/e2e over deploy/)"
+  log "deploying the server (test/e2e over server/deploy/)"
   kubectl apply -k "${repo}/test/e2e" >/dev/null
   kubectl -n traefik-murmel rollout status deployment/traefik-murmel --timeout=120s
 

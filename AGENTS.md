@@ -11,6 +11,11 @@ changing it.
 | `/` (`murmel.go`) | Traefik middleware plugin | source, interpreted by Yaegi inside Traefik |
 | `/server` | murmel server, the only part with Kubernetes access | compiled, `scratch` image |
 
+The plugin has to stay in the repository root: Traefik loads a plugin by
+module name and version and expects `go.mod`, `.traefik.yml` and the
+sources there. What belongs to the server alone, including its `Dockerfile`
+and the manifests in `server/deploy/`, lives under `server/`.
+
 They share no code. The wire format of `POST /v1/wake`
 (`{"namespace","name"}` → `{"status":"ready"|"starting"}`) is declared in
 both on purpose. Keep it backward compatible, or change plugin, server and
@@ -77,7 +82,7 @@ scripts/e2e.sh
 ```
 
 Run `scripts/e2e.sh` when the plugin's request handling, the server's
-scaling, or anything in `deploy/` or `test/e2e/` changes. Without a Docker
+scaling, or anything in `server/deploy/` or `test/e2e/` changes. Without a Docker
 daemon, say so; CI runs it on every pull request.
 
 All of them, every time the plugin changes. The two Yaegi runs are the ones
@@ -101,7 +106,7 @@ wall-clock durations.
 
 Plugin and server are released together under one tag. Traefik fetches the
 plugin source at that tag; CI builds the server image from it. The version
-also appears in `deploy/kustomization.yaml`, `README.md`,
+also appears in `server/deploy/kustomization.yaml`, `README.md`,
 `examples/k3s-helmchartconfig.yaml` and `examples/traefik-static.yaml`.
 
 The Yaegi versions in `ci.yml`, `scripts/yaegi-smoke.sh` and the README
