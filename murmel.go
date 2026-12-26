@@ -94,7 +94,6 @@ func CreateConfig() *Config {
 type Murmel struct {
 	next   http.Handler
 	name   string
-	gen    int // this instance's number among those built for name, see superseded
 	client *http.Client
 	logger *log.Logger
 
@@ -121,7 +120,10 @@ type Murmel struct {
 	// warmUntil is set at readySince and cleared by the first probe of the
 	// next handler that is not answered 503. Until then, or until this time,
 	// requests are held back: Traefik may not know the new endpoint yet.
-	warmUntil  time.Time
+	warmUntil time.Time
+	// readyGen is how many instances had been built for this middleware
+	// name when the target turned ready, see superseded.
+	readyGen   int
 	lastReport time.Time // last time the server answered about a request
 	call       *wakeCall // the call to the server in progress, shared by everyone who needs an answer
 
@@ -171,7 +173,8 @@ const (
 
 // generations counts, per middleware name, the instances built so far. The
 // one thing instances share: it tells an old one that Traefik has built a
-// new handler chain since, see superseded.
+// new handler chain since, see superseded. Lock order: m.mu, then
+// generationsMu.
 var (
 	generationsMu sync.Mutex
 	generations   = map[string]int{}
@@ -232,13 +235,11 @@ func New(_ context.Context, next http.Handler, cfg *Config, name string) (http.H
 
 	generationsMu.Lock()
 	generations[name]++
-	gen := generations[name]
 	generationsMu.Unlock()
 
 	return &Murmel{
 		next:            next,
 		name:            name,
-		gen:             gen,
 		client:          &http.Client{Timeout: 5 * time.Second},
 		logger:          logger,
 		wakeURL:         strings.TrimRight(cfg.ServerURL, "/") + "/v1/wake",
@@ -422,14 +423,21 @@ func (m *Murmel) forward(rw http.ResponseWriter, req *http.Request, giveUp time.
 	m.next.ServeHTTP(rw, req)
 }
 
-// superseded says whether Traefik has built a newer instance of this
-// middleware, which it does together with a whole new handler chain on every
-// configuration change. Requests still in this instance are then on a chain
-// that no longer follows the Service's endpoints.
+// superseded says whether Traefik has built another instance of this
+// middleware since the target turned ready, which it does together with a
+// whole new handler chain on every configuration change, such as the one
+// that brings the new endpoint. Requests still in this instance are then on
+// a chain that no longer follows the Service's endpoints.
+//
+// Counted from the wakeup, not from this instance's own birth: Traefik
+// builds several instances with one name in a single pass (one per router
+// and entry point), and those siblings supersede nothing.
 func (m *Murmel) superseded() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	generationsMu.Lock()
 	defer generationsMu.Unlock()
-	return generations[m.name] != m.gen
+	return generations[m.name] != m.readyGen
 }
 
 // retryNow tells a held client to send the request again. Unlike the 503
@@ -742,6 +750,9 @@ func (m *Murmel) wake(ctx context.Context) (string, error) {
 			m.starting = false
 			m.readySince = now
 			m.warmUntil = now.Add(m.blockTimeout)
+			generationsMu.Lock()
+			m.readyGen = generations[m.name]
+			generationsMu.Unlock()
 		}
 	} else {
 		m.ready = false

@@ -1011,3 +1011,22 @@ func TestSupersededInstanceAsksClientToRetry(t *testing.T) {
 		t.Fatalf("next handler saw %q: the request must not be sent down the old chain", next.seen())
 	}
 }
+
+func TestSiblingInstanceDoesNotSupersede(t *testing.T) {
+	// Traefik builds several instances with one name in one pass. Built
+	// before the wakeup, they say nothing about a new chain: the request
+	// keeps waiting for Traefik rather than being sent away.
+	next := &traefik{failFor: 3}
+	m, _ := newWarmingMurmel(t, next, nil)
+	cfg := CreateConfig()
+	cfg.ServerURL, cfg.Namespace, cfg.Deployment = "http://murmel", "monitoring", "grafana"
+	if _, err := New(context.Background(), nextOK, cfg, m.name); err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	rec := httptest.NewRecorder()
+	m.ServeHTTP(rec, apiRequest(http.MethodGet, ""))
+	if rec.Code != http.StatusOK || rec.Body.String() != "upstream" {
+		t.Fatalf("got %d %q, want the request held and then served", rec.Code, rec.Body.String())
+	}
+}
