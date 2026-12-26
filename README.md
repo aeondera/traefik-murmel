@@ -91,7 +91,7 @@ binary on `scratch`, with a 48 Mi memory limit.
 ### 1. The server
 
 ```sh
-kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.2"
+kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.3"
 ```
 
 That creates the namespace `traefik-murmel` with the server, its Service, and
@@ -119,7 +119,7 @@ experimental:
   plugins:
     murmel:
       moduleName: github.com/aeondera/traefik-murmel
-      version: v0.2.2
+      version: v0.2.3
 ```
 
 Traefik downloads remote plugins from GitHub when it starts. If it must not

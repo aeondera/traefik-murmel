@@ -1,11 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.2"
+# kubectl apply -k "github.com/aeondera/traefik-murmel//server/deploy?ref=v0.2.3"
 resources:
   - server.yaml
 
 # Pin the image of the release you deploy. Better still, by digest.
 images:
   - name: ghcr.io/aeondera/traefik-murmel
-    newTag: v0.2.2
+    newTag: v0.2.3
