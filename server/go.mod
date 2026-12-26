@@ -1,3 +1,3 @@
 module github.com/aeondera/traefik-murmel/server
 
-go 1.25
+go 1.27
