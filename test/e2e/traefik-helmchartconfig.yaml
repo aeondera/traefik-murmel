@@ -43,13 +43,10 @@ spec:
         allowEmptyServices: true
       kubernetesCRD:
         allowEmptyServices: true
-    additionalArguments:
-      # Traefik applies a new configuration at most this often (default 2s).
-      # A longer pause widens the gap between a woken pod turning ready and
-      # Traefik knowing its endpoint, which is when Traefik answers its own
-      # 503. The cold start scenarios then hit that gap on every run instead
-      # of by chance.
-      - --providers.providersThrottleDuration=5s
+    # No providersThrottleDuration here: Traefik's default timing is part of
+    # what is tested. With a longer pause Traefik rebuilt its handler chain
+    # only after the plugin had heard "ready", which hid that it usually
+    # rebuilds before, and that the plugin then missed it.
     logs:
       access:
         enabled: true
