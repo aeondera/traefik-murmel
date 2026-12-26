@@ -8,7 +8,7 @@ experimental:
   plugins:
     murmel:
       moduleName: github.com/aeondera/traefik-murmel
-      version: v0.1.0
+      version: v0.2.0
   # localPlugins:
   #   murmel:
   #     moduleName: github.com/aeondera/traefik-murmel
