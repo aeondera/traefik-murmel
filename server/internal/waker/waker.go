@@ -55,30 +55,93 @@ type Kube interface {
 	Scale(ctx context.Context, namespace, name string, replicas int32) error
 }
 
+const (
+	// MinIdleTimeout is the shortest idle timeout murmel accepts. The plugin
+	// reports a Deployment in use only every reportInterval (10s by
+	// default) and trusts a "ready" for as long; an idle timeout near that
+	// would put a Deployment to sleep while it is being used.
+	MinIdleTimeout = time.Minute
+
+	// cacheFor is how long the answer of one GetDeployment is reused for
+	// further Wake calls. /v1/wake is unauthenticated and every held request
+	// polls it; this keeps the load on the API server independent of the
+	// number of callers, and is short enough not to hide "ready" for long.
+	cacheFor = 500 * time.Millisecond
+
+	// callTimeout bounds one check of a Deployment. The check runs on its
+	// own, not on the caller's context: a caller that gives up must neither
+	// abort a scale-up that others are waiting for nor count as an API
+	// error.
+	callTimeout = 10 * time.Second
+
+	// answerWithin is how long a Wake waits for a check before it answers
+	// with what was last known about the Deployment. The plugin gives up on
+	// a call after 5s and would then pass requests on unchecked, so an
+	// answer has to be on its way well before that even when the API is
+	// slow.
+	answerWithin = 3 * time.Second
+)
+
 // Waker tracks when each enabled Deployment was last used.
 type Waker struct {
 	kube        Kube
 	defaultIdle time.Duration
 	log         *slog.Logger
 	now         func() time.Time
+	// answerWithin is the constant of that name, a field so tests can
+	// shorten it.
+	answerWithin time.Duration
 
-	mu       sync.Mutex
-	lastSeen map[string]time.Time // "namespace/name" -> last reported request
+	// mu guards entries and everything in them. It is never held across a
+	// Kubernetes API call; calls for one Deployment are serialized through
+	// entry.call and entry.scaling instead.
+	mu      sync.Mutex
+	entries map[string]*entry // "namespace/name"
 
 	wakeups    atomic.Int64
 	scaleDowns atomic.Int64
 	errors     atomic.Int64
 }
 
+// entry is what the Waker knows about one Deployment.
+type entry struct {
+	lastSeen time.Time // last reported request, or when Reap first saw it running
+	// known is set once the Deployment has been seen to exist with the
+	// label. Until then the entry belongs to a Wake still checking, and is
+	// dropped again if the check fails: the endpoint is unauthenticated,
+	// and names that do not exist must not pile up.
+	known bool
+
+	call    *call         // the check in progress, shared by concurrent Wakes
+	scaling chan struct{} // closed when the scale-down in progress has finished
+
+	status    Status    // answer of the last successful check
+	checkedAt time.Time // zero when there is no answer to reuse
+}
+
+// call is one check of a Deployment that several Wakes wait for.
+type call struct {
+	done   chan struct{}
+	after  chan struct{} // a scale-down to wait for first, or nil
+	status Status
+	err    error
+}
+
 // New returns a Waker. defaultIdle applies to Deployments without
-// AnnotationIdleTimeout.
+// AnnotationIdleTimeout; it is raised to MinIdleTimeout if shorter.
 func New(k Kube, defaultIdle time.Duration, log *slog.Logger) *Waker {
+	if defaultIdle < MinIdleTimeout {
+		log.Warn("idle timeout below the minimum, using the minimum",
+			"idleTimeout", defaultIdle.String(), "minimum", MinIdleTimeout.String())
+		defaultIdle = MinIdleTimeout
+	}
 	return &Waker{
-		kube:        k,
-		defaultIdle: defaultIdle,
-		log:         log,
-		now:         time.Now,
-		lastSeen:    map[string]time.Time{},
+		kube:         k,
+		defaultIdle:  defaultIdle,
+		log:          log,
+		now:          time.Now,
+		answerWithin: answerWithin,
+		entries:      map[string]*entry{},
 	}
 }
 
@@ -86,7 +149,99 @@ func key(namespace, name string) string { return namespace + "/" + name }
 
 // Wake records a request for namespace/name and scales it up if it is at
 // zero.
+//
+// The request is recorded before the Kubernetes API is asked, so a Reap that
+// re-checks the idle clock meanwhile sees it. Concurrent Wakes for the same
+// Deployment share one check, and its answer is reused for cacheFor. A check
+// never overlaps a scale-down of the same Deployment: it waits for it to
+// finish, then sees zero replicas and scales back up.
+//
+// The caller is not made to wait for all of that. During a scale-down the
+// answer is "starting" at once, since that is what the check will find, and
+// a check that takes longer than answerWithin is answered with the last
+// known state while it carries on.
 func (w *Waker) Wake(ctx context.Context, namespace, name string) (Status, error) {
+	k := key(namespace, name)
+
+	w.mu.Lock()
+	now := w.now()
+	e := w.entries[k]
+	if e == nil {
+		e = &entry{}
+		w.entries[k] = e
+	}
+	e.lastSeen = now
+	if e.call == nil && e.scaling == nil && !e.checkedAt.IsZero() && now.Sub(e.checkedAt) < cacheFor {
+		status := e.status
+		w.mu.Unlock()
+		return status, nil
+	}
+	c := e.call
+	if c == nil {
+		c = &call{done: make(chan struct{}), after: e.scaling}
+		e.call = c
+		go w.check(k, namespace, name, e, c)
+	}
+	scalingDown := e.scaling != nil
+	last := e.status // "" until a check has succeeded
+	w.mu.Unlock()
+
+	if scalingDown {
+		return Starting, nil
+	}
+
+	timer := time.NewTimer(w.answerWithin)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.done:
+		return c.status, c.err
+	case <-timer.C:
+	}
+	if last != "" {
+		return last, nil
+	}
+	// Nothing known yet, not even whether the Deployment exists and is
+	// enabled: there is no honest answer before the check has one.
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-c.done:
+		return c.status, c.err
+	}
+}
+
+// check asks the API about one Deployment, scales it up if needed and
+// publishes the answer to everyone waiting on c.
+func (w *Waker) check(k, namespace, name string, e *entry, c *call) {
+	if c.after != nil {
+		<-c.after
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+
+	status, err := w.checkOnce(ctx, namespace, name)
+
+	w.mu.Lock()
+	e.call = nil
+	switch {
+	case err == nil:
+		e.known = true
+		e.status, e.checkedAt = status, w.now()
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrNotEnabled):
+		// Deleted or never enabled: nothing to track. No scale-down can
+		// be running, Reap only scales Deployments it lists as enabled.
+		delete(w.entries, k)
+	case !e.known:
+		delete(w.entries, k)
+	}
+	c.status, c.err = status, err
+	w.mu.Unlock()
+	close(c.done)
+}
+
+func (w *Waker) checkOnce(ctx context.Context, namespace, name string) (Status, error) {
 	d, err := w.kube.GetDeployment(ctx, namespace, name)
 	if errors.Is(err, kube.ErrNotFound) {
 		return "", ErrNotFound
@@ -98,10 +253,6 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) (Status, error
 	if d.Labels[LabelEnabled] != "true" {
 		return "", ErrNotEnabled
 	}
-
-	w.mu.Lock()
-	w.lastSeen[key(namespace, name)] = w.now()
-	w.mu.Unlock()
 
 	if d.Replicas == 0 {
 		replicas := w.wakeReplicas(d)
@@ -127,68 +278,110 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) (Status, error
 // clock at the first Reap that sees it, rather than being put to sleep at
 // once.
 func (w *Waker) Reap(ctx context.Context) error {
+	listedAt := w.now()
 	deployments, err := w.kube.ListDeployments(ctx, LabelEnabled+"=true")
 	if err != nil {
-		w.errors.Add(1)
+		if ctx.Err() == nil {
+			w.errors.Add(1)
+		}
 		return fmt.Errorf("listing deployments: %w", err)
 	}
 
+	type candidate struct {
+		d    kube.Deployment
+		idle time.Duration
+	}
 	now := w.now()
 	present := make(map[string]bool, len(deployments))
-	var idle []kube.Deployment
+	var idle []candidate
 
 	w.mu.Lock()
 	for _, d := range deployments {
 		k := key(d.Namespace, d.Name)
+		e := w.entries[k]
 		if d.Replicas == 0 {
-			delete(w.lastSeen, k)
+			// Asleep: no clock to keep. Unless a Wake has come in since
+			// the list was taken, which is scaling it up right now.
+			if e != nil && e.forgettable(listedAt) {
+				delete(w.entries, k)
+			}
 			continue
 		}
 		present[k] = true
-		last, ok := w.lastSeen[k]
-		if !ok {
-			w.lastSeen[k] = now
+		if e == nil {
+			w.entries[k] = &entry{lastSeen: now, known: true}
 			continue
 		}
-		if now.Sub(last) >= w.idleTimeout(d) {
-			idle = append(idle, d)
+		e.known = true
+		timeout := w.idleTimeout(d)
+		if now.Sub(e.lastSeen) >= timeout {
+			idle = append(idle, candidate{d: d, idle: timeout})
 		}
 	}
 	// Forget Deployments that were deleted or lost the label.
-	for k := range w.lastSeen {
-		if !present[k] {
-			delete(w.lastSeen, k)
+	for k, e := range w.entries {
+		if !present[k] && e.forgettable(listedAt) {
+			delete(w.entries, k)
 		}
 	}
 	w.mu.Unlock()
 
 	var errs []error
-	for _, d := range idle {
-		k := key(d.Namespace, d.Name)
-
-		// Re-check under the lock: a request may have come in while the
-		// list was being processed.
-		w.mu.Lock()
-		last := w.lastSeen[k]
-		stillIdle := w.now().Sub(last) >= w.idleTimeout(d)
-		w.mu.Unlock()
-		if !stillIdle {
-			continue
+	for _, c := range idle {
+		if err := w.scaleDown(ctx, c.d, c.idle); err != nil {
+			errs = append(errs, err)
 		}
-
-		if err := w.kube.Scale(ctx, d.Namespace, d.Name, 0); err != nil {
-			w.errors.Add(1)
-			errs = append(errs, fmt.Errorf("scaling %s to 0: %w", k, err))
-			continue
-		}
-		w.mu.Lock()
-		delete(w.lastSeen, k)
-		w.mu.Unlock()
-		w.scaleDowns.Add(1)
-		w.log.Info("put deployment to sleep", "namespace", d.Namespace, "name", d.Name,
-			"idle", w.now().Sub(last).Round(time.Second).String())
 	}
 	return errors.Join(errs...)
+}
+
+// forgettable says whether nothing about the entry has changed since t and
+// nothing is in progress for it. w.mu must be held.
+func (e *entry) forgettable(t time.Time) bool {
+	return e.call == nil && e.scaling == nil && e.lastSeen.Before(t)
+}
+
+// scaleDown puts one idle Deployment to sleep, unless a request has come in
+// since Reap looked. While it runs, Wakes for the Deployment wait for it, and
+// it does not start while a Wake is checking.
+func (w *Waker) scaleDown(ctx context.Context, d kube.Deployment, timeout time.Duration) error {
+	k := key(d.Namespace, d.Name)
+
+	w.mu.Lock()
+	e := w.entries[k]
+	if e == nil || e.call != nil || e.scaling != nil || w.now().Sub(e.lastSeen) < timeout {
+		w.mu.Unlock()
+		return nil
+	}
+	seen := e.lastSeen
+	done := make(chan struct{})
+	e.scaling = done
+	// A cached "ready" is about to be wrong.
+	e.status, e.checkedAt = Starting, time.Time{}
+	w.mu.Unlock()
+
+	err := w.kube.Scale(ctx, d.Namespace, d.Name, 0)
+
+	w.mu.Lock()
+	e.scaling = nil
+	// If a Wake came in meanwhile, it is waiting on done and will scale the
+	// Deployment back up; keep its entry.
+	if err == nil && e.call == nil && e.lastSeen.Equal(seen) {
+		delete(w.entries, k)
+	}
+	w.mu.Unlock()
+	close(done)
+
+	if err != nil {
+		if ctx.Err() == nil {
+			w.errors.Add(1)
+		}
+		return fmt.Errorf("scaling %s to 0: %w", k, err)
+	}
+	w.scaleDowns.Add(1)
+	w.log.Info("put deployment to sleep", "namespace", d.Namespace, "name", d.Name,
+		"idle", w.now().Sub(seen).Round(time.Second).String())
+	return nil
 }
 
 // Run calls Reap every interval until ctx is done.
@@ -218,6 +411,11 @@ func (w *Waker) idleTimeout(d kube.Deployment) time.Duration {
 			"annotation", AnnotationIdleTimeout, "value", v)
 		return w.defaultIdle
 	}
+	if idle < MinIdleTimeout {
+		w.log.Warn("idle timeout below the minimum, using the minimum", "namespace", d.Namespace, "name", d.Name,
+			"annotation", AnnotationIdleTimeout, "value", v, "minimum", MinIdleTimeout.String())
+		return MinIdleTimeout
+	}
 	return idle
 }
 
@@ -246,7 +444,12 @@ type Stats struct {
 // Stats returns the counters since start.
 func (w *Waker) Stats() Stats {
 	w.mu.Lock()
-	tracked := len(w.lastSeen)
+	tracked := 0
+	for _, e := range w.entries {
+		if e.known {
+			tracked++
+		}
+	}
 	w.mu.Unlock()
 	return Stats{
 		Wakeups:    w.wakeups.Load(),

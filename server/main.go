@@ -10,7 +10,7 @@
 // Configuration, all optional, as environment variables:
 //
 //	MURMEL_LISTEN_ADDR     default :8080
-//	MURMEL_IDLE_TIMEOUT    default 15m  (per Deployment: annotation traefik-murmel.aeondera.io/idle-timeout)
+//	MURMEL_IDLE_TIMEOUT    default 15m, at least 1m (per Deployment: annotation traefik-murmel.aeondera.io/idle-timeout)
 //	MURMEL_REAP_INTERVAL   default 30s
 //	MURMEL_LOG_LEVEL       debug, info (default), warn, error
 package main
@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
 	"syscall"
 	"time"
 
@@ -121,9 +122,20 @@ func newHandler(w Waker, log *slog.Logger) http.Handler {
 			http.Error(rw, `body must be {"namespace": "...", "name": "..."}`, http.StatusBadRequest)
 			return
 		}
+		// The names end up in API paths. PathEscape does not stop "..",
+		// and anything that is not a valid name cannot be a Deployment.
+		if !isDNSLabel(body.Namespace) || !isDNSSubdomain(body.Name) {
+			http.Error(rw, "namespace must be a DNS-1123 label and name a DNS-1123 subdomain", http.StatusBadRequest)
+			return
+		}
 
 		status, err := w.Wake(req.Context(), body.Namespace, body.Name)
 		switch {
+		case err != nil && req.Context().Err() != nil:
+			// The caller gave up (the plugin times out after 5s). Not a
+			// Kubernetes error, and nobody is left to answer.
+			log.Debug("wake abandoned by the caller", "namespace", body.Namespace, "name", body.Name)
+			return
 		case errors.Is(err, waker.ErrNotFound):
 			http.Error(rw, err.Error(), http.StatusNotFound)
 			return
@@ -165,6 +177,18 @@ murmel_tracked_deployments %d
 
 	return mux
 }
+
+var (
+	dnsLabel     = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+	dnsSubdomain = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+)
+
+// isDNSLabel checks an RFC 1123 label, which is what namespace names are.
+func isDNSLabel(s string) bool { return len(s) <= 63 && dnsLabel.MatchString(s) }
+
+// isDNSSubdomain checks an RFC 1123 subdomain, which is what Deployment
+// names are.
+func isDNSSubdomain(s string) bool { return len(s) <= 253 && dnsSubdomain.MatchString(s) }
 
 func env(name, fallback string) string {
 	if v := os.Getenv(name); v != "" {

@@ -38,6 +38,15 @@ func TestWakeHandler(t *testing.T) {
 		{"api down", stubWaker{err: errors.New("x")}, `{"namespace":"n","name":"d"}`, 502, "Kubernetes API"},
 		{"missing name", stubWaker{}, `{"namespace":"n"}`, 400, "body must be"},
 		{"unknown field", stubWaker{}, `{"namespace":"n","name":"d","replicas":9}`, 400, "body must be"},
+		{"dotted name", stubWaker{status: waker.Ready}, `{"namespace":"n","name":"web.v2"}`, 200, `{"status":"ready"}`},
+		{"dot dot name", stubWaker{}, `{"namespace":"n","name":".."}`, 400, "DNS-1123"},
+		{"slash in name", stubWaker{}, `{"namespace":"n","name":"d/scale"}`, 400, "DNS-1123"},
+		{"upper case", stubWaker{}, `{"namespace":"N","name":"d"}`, 400, "DNS-1123"},
+		{"dot in namespace", stubWaker{}, `{"namespace":"a.b","name":"d"}`, 400, "DNS-1123"},
+		{"dot dot namespace", stubWaker{}, `{"namespace":"..","name":"d"}`, 400, "DNS-1123"},
+		{"long namespace", stubWaker{}, `{"namespace":"` + strings.Repeat("a", 64) + `","name":"d"}`, 400, "DNS-1123"},
+		{"long name", stubWaker{}, `{"namespace":"n","name":"` + strings.Repeat("a", 254) + `"}`, 400, "DNS-1123"},
+		{"trailing dash", stubWaker{}, `{"namespace":"n","name":"d-"}`, 400, "DNS-1123"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,5 +75,17 @@ func TestMetrics(t *testing.T) {
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	if !strings.Contains(rec.Body.String(), "murmel_wakeups_total 3\n") {
 		t.Fatalf("metrics:\n%s", rec.Body.String())
+	}
+}
+
+func TestWakeCancelledByCallerIsNotLoggedAsError(t *testing.T) {
+	var logs strings.Builder
+	h := newHandler(stubWaker{err: context.Canceled}, slog.New(slog.NewTextHandler(&logs, nil)))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/v1/wake", strings.NewReader(`{"namespace":"n","name":"d"}`)).WithContext(ctx)
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if logs.Len() != 0 {
+		t.Fatalf("a cancelled caller was logged:\n%s", logs.String())
 	}
 }
