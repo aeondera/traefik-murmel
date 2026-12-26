@@ -180,7 +180,7 @@ func (w *Waker) Wake(ctx context.Context, namespace, name string) (Status, error
 	if c == nil {
 		c = &call{done: make(chan struct{}), after: e.scaling}
 		e.call = c
-		go w.check(k, namespace, name, e, c)
+		go w.check(k, namespace, name, e, c) //nolint:gosec // G118: detached from the caller on purpose, see callTimeout.
 	}
 	scalingDown := e.scaling != nil
 	last := e.status // "" until a check has succeeded

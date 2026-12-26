@@ -58,6 +58,11 @@ Code that compiles is not proof that it works. Rules:
 
 ## Checks before calling something done
 
+`make check` runs everything below except the end-to-end test; `make lint`
+is the formatting and lint part alone (golangci-lint v2, `.golangci.yml`),
+and `make hooks` makes it run before every commit. A `//nolint` needs the
+linter's name and the reason.
+
 ```sh
 # plugin
 gofmt -l *.go test/ && go vet ./... && go test -race -count=1 ./...

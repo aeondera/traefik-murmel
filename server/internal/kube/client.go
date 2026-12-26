@@ -91,7 +91,7 @@ func fileToken(path string, maxAge time.Duration) func() (string, error) {
 		if token != "" && time.Since(readAt) < maxAge {
 			return token, nil
 		}
-		b, err := os.ReadFile(path)
+		b, err := os.ReadFile(path) //nolint:gosec // G304: the path is the service account token, fixed at start.
 		if err != nil {
 			if token != "" {
 				return token, nil // keep using the old one until it fails upstream

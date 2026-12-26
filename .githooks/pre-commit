@@ -1,0 +1,6 @@
+#!/bin/sh
+# Formatting and lint before every commit. Enable once with `make hooks`.
+# Tests are not run here; `make check` runs everything.
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+exec make --no-print-directory lint
