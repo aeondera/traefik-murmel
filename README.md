@@ -39,14 +39,43 @@ binary on distroless, with a 48 Mi memory limit.
     status 503 that reloads itself every few seconds.
   - Everything else (API calls, `curl`, WebSockets) is held until the target
     is ready, up to `blockTimeout`, then gets a 503 with `Retry-After`.
+- **Just woken**: the pod is ready before Traefik knows its endpoint, and
+  how long Traefik takes differs per cluster (its Kubernetes provider
+  batches changes). So after `settleDelay` the plugin does not guess but
+  asks: it sends a `HEAD` request of its own for the same URL down the
+  chain, and while that is answered 503, requests are held. Browsers get
+  the waiting page again, everything else waits, within the same
+  `blockTimeout` as before. The first probe answered with anything else
+  ends this, and from then on nothing extra is sent. The client's request
+  itself is always passed on untouched, never buffered.
+  - Put murmel **last** in the middleware chain. A middleware between it
+    and the service that answers the probe itself (an auth check, say)
+    hides Traefik's 503 from it.
+  - A middleware instance that never saw the target starting (another
+    router, another Traefik replica) cannot know that it was just woken
+    and neither waits nor probes.
 - **While running**: requests pass straight through. The plugin reports
   activity to the server at most once per `reportInterval`, so the extra
-  hop is not on the path of every request.
+  hop is not on the path of every request. Requests that stay open
+  (WebSockets, streams, long downloads) are reported every `reportInterval`
+  for as long as they run, so they keep the target awake.
 - **Idle**: once no request has been reported for the idle timeout, the
-  server scales the Deployment to zero.
-- **Server unreachable**: the plugin fails open and passes the request on. If
-  the target is running, it is served. If not, Traefik answers 503 as it
-  would without murmel.
+  server scales the Deployment to zero. A request that comes in while that
+  happens scales it straight back up.
+- **Server unreachable or refusing**: the plugin fails open and passes the
+  request on. If the target is running, it is served. If not, Traefik
+  answers 503 as it would without murmel. For the next 5 seconds requests
+  pass straight through without asking the server again, so a hanging
+  server does not cost every request a timeout, and the failure is logged
+  at most once a minute. The exception is a target the server has just
+  reported as starting: then a failed or slow answer changes nothing,
+  browsers keep getting the waiting page and held requests keep waiting.
+- **Load on the server**: requests of one middleware instance that wait at
+  the same time share one call to the server. The server in turn shares one
+  Kubernetes API call among concurrent callers for the same Deployment, and
+  reuses its answer for 500ms. If the Kubernetes API takes more than 3
+  seconds, the server answers with what it last knew, so the plugin's
+  5-second timeout is not what decides.
 
 ## Install
 
@@ -62,7 +91,7 @@ a ClusterRole for `get`/`list` on Deployments and `patch` on
 
 | Variable | Default | |
 | --- | --- | --- |
-| `MURMEL_IDLE_TIMEOUT` | `15m` | default idle timeout |
+| `MURMEL_IDLE_TIMEOUT` | `15m` | default idle timeout, at least `1m` |
 | `MURMEL_REAP_INTERVAL` | `30s` | how often idle Deployments are checked |
 | `MURMEL_LISTEN_ADDR` | `:8080` | |
 | `MURMEL_LOG_LEVEL` | `info` | `debug` logs every wake call |
@@ -103,9 +132,15 @@ metadata:
   labels:
     traefik-murmel.aeondera.io/enabled: "true"          # required
   annotations:
-    traefik-murmel.aeondera.io/idle-timeout: 30m        # optional, overrides the server default
+    traefik-murmel.aeondera.io/idle-timeout: 30m        # optional, overrides the server default, at least 1m
     traefik-murmel.aeondera.io/replicas: "1"            # optional, replicas to wake up to
 ```
+
+Idle timeouts below one minute are raised to one minute, with a warning in
+the server log. The plugin reports activity only every `reportInterval` and
+trusts a "ready" for as long, so a shorter timeout could put a Deployment to
+sleep while it is in use. For the same reason the plugin keeps
+`reportInterval` between 1s and 30s, whatever is configured.
 
 ⚠️ If a GitOps tool or `kubectl apply` keeps writing `spec.replicas: 1`, every
 sync wakes the workload. Leave `replicas` out of the manifest, or remove it
@@ -138,9 +173,9 @@ or list it under `middlewares` in an IngressRoute. A complete example with
 | `namespace`, `deployment` | — | required, the target |
 | `mode` | `auto` | `auto`: page for browsers, hold everything else. `page`: always the page. `block`: always hold |
 | `blockTimeout` | `60s` | keep it below the timeout of whatever sits in front of Traefik (Cloudflare: 100s) |
-| `refreshInterval` | `3s` | reload interval of the waiting page |
-| `reportInterval` | `10s` | longest gap between activity reports to the server |
-| `settleDelay` | `1s` | pause after the target turns ready, so Traefik has picked up the new endpoint |
+| `refreshInterval` | `3s` | reload interval of the waiting page, and `Retry-After` (at least 1s) |
+| `reportInterval` | `10s` | longest gap between activity reports to the server, also for requests that stay open. Limited to 1s–30s |
+| `settleDelay` | `1s` | the least requests are held after the target turns ready. After that the plugin probes until Traefik has the new endpoint |
 | `displayName` | `deployment` | shown on the waiting page |
 
 ## Security notes
@@ -172,7 +207,8 @@ docker build -t traefik-murmel .                                 # server image
 ```
 
 The plugin runs in Traefik's Yaegi interpreter, not as compiled Go: standard
-library only, no `embed`, no `unsafe`, no goroutines that outlive a request.
+library only, no `embed`, no `unsafe`, no goroutines that outlive the requests
+they serve (the activity reporter runs only while a request is in flight).
 Code that compiles is not proof that it works. The Yaegi runs in CI are the
 check that counts.
 
