@@ -1,0 +1,20 @@
+# Traefik static configuration (file provider / CLI equivalent), outside K3s.
+#
+# The remote form downloads the plugin from GitHub when Traefik starts. If
+# Traefik must not reach the internet at startup, use the local form: put this
+# repository at /plugins-local/src/github.com/aeondera/traefik-murmel inside
+# the Traefik container (image layer or volume) and use localPlugins instead.
+experimental:
+  plugins:
+    murmel:
+      moduleName: github.com/aeondera/traefik-murmel
+      version: v0.1.0
+  # localPlugins:
+  #   murmel:
+  #     moduleName: github.com/aeondera/traefik-murmel
+
+providers:
+  kubernetesIngress:
+    allowEmptyServices: true
+  kubernetesCRD:
+    allowEmptyServices: true

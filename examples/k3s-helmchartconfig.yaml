@@ -1,0 +1,25 @@
+# Enabling the plugin in the Traefik that ships with K3s.
+#
+# K3s merges this over its own values for the bundled chart. If you already
+# have a HelmChartConfig named "traefik", add the `experimental` block to it
+# instead — there can only be one.
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+  name: traefik
+  namespace: kube-system
+spec:
+  valuesContent: |-
+    experimental:
+      plugins:
+        murmel:
+          moduleName: github.com/aeondera/traefik-murmel
+          version: v0.1.0
+    # Already the chart default, stated because murmel depends on it: with
+    # zero endpoints the router must still exist, or Traefik answers 404
+    # before the middleware ever runs.
+    providers:
+      kubernetesIngress:
+        allowEmptyServices: true
+      kubernetesCRD:
+        allowEmptyServices: true

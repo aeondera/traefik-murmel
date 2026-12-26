@@ -1,0 +1,126 @@
+# The murmel server: one replica, cluster-internal only.
+#
+# One replica on purpose. The idle clocks live in memory; two replicas would
+# each see half the requests and put a busy workload to sleep. A restart
+# loses nothing that matters: running Deployments simply start a fresh idle
+# timeout (see server/internal/waker).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: traefik-murmel
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: traefik-murmel
+  namespace: traefik-murmel
+---
+# What murmel may do: read Deployments, and change their replica count via
+# the scale subresource — nothing else on them. Which ones it actually
+# touches is limited by the label traefik-murmel.aeondera.io/enabled=true, checked in
+# the server.
+#
+# To narrow this further, replace the ClusterRole/ClusterRoleBinding with a
+# Role/RoleBinding per namespace. Note that the reaper lists Deployments
+# across all namespaces, so with namespaced Roles it needs cluster-wide
+# "list" or it will log errors.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: traefik-murmel
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: traefik-murmel
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: traefik-murmel
+subjects:
+  - kind: ServiceAccount
+    name: traefik-murmel
+    namespace: traefik-murmel
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: traefik-murmel
+  namespace: traefik-murmel
+  labels:
+    app.kubernetes.io/name: traefik-murmel
+spec:
+  replicas: 1
+  # Recreate, not RollingUpdate: never two servers with separate idle clocks.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik-murmel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: traefik-murmel
+    spec:
+      serviceAccountName: traefik-murmel
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: ghcr.io/aeondera/traefik-murmel
+          env:
+            - name: MURMEL_IDLE_TIMEOUT
+              value: 15m
+            - name: MURMEL_REAP_INTERVAL
+              value: 30s
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 48Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-murmel
+  namespace: traefik-murmel
+  labels:
+    app.kubernetes.io/name: traefik-murmel
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: traefik-murmel
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

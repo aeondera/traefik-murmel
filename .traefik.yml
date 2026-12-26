@@ -1,0 +1,21 @@
+displayName: Murmel (scale to zero)
+type: middleware
+iconPath: .assets/icon.png
+
+import: github.com/aeondera/traefik-murmel
+
+summary: >-
+  Wakes a Kubernetes Deployment scaled to zero on the first request and puts
+  it back to sleep when idle. Shows a waiting page to browsers and holds API
+  requests while the workload starts. Needs the murmel server, which does the
+  scaling, so the Traefik pod itself never gets rights on the Kubernetes API.
+
+testData:
+  serverUrl: http://traefik-murmel.traefik-murmel.svc.cluster.local:8080
+  namespace: default
+  deployment: whoami
+  mode: auto
+  blockTimeout: 60s
+  refreshInterval: 3s
+  reportInterval: 10s
+  settleDelay: 1s
