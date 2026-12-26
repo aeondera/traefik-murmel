@@ -30,6 +30,12 @@ Code that compiles is not proof that it works. Rules:
   `Header`/`Write`/`WriteHeader`) on its way back into Traefik, which stalls
   streams. That is why the plugin probes with its own `HEAD` request after a
   wakeup instead of catching the response.
+- No `select` in the plugin. Yaegi v0 keeps the channels of a `select`
+  statement in one place for all goroutines running it, so concurrent
+  requests wait on each other's channels: one gets another's cancellation,
+  or hangs. It shows up about once in eighty runs with ten requests in
+  parallel. Wait with `sleepCtx` and `waitFor` (a context and a plain
+  receive) instead.
 - Keep the Go simple. Known to break under Yaegi v0 although it compiles:
   `a, err = x, nil` on existing variables (panics), and a `func` type used
   as an `io.Writer`.

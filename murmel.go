@@ -140,7 +140,8 @@ type Murmel struct {
 
 // wakeCall is one call to the server that several requests wait for.
 type wakeCall struct {
-	done   chan struct{}
+	done   context.Context // done when the call has its answer; a context so it can be waited for without a select
+	finish context.CancelFunc
 	status string
 	err    error
 	// abandoned means the request that made the call went away before it
@@ -475,15 +476,29 @@ func (m *Murmel) settle(ctx context.Context) bool {
 
 // sleepCtx waits d, or less if ctx is done first. It reports whether the
 // full time passed.
+//
+// A timeout context and a plain receive, here and wherever else the plugin
+// waits for one of two things, instead of a select: Yaegi v0 keeps the
+// channels of a select statement in one place for all goroutines running
+// it, so concurrent requests end up waiting on each other's channels. One
+// then returns when another's context ends, or hangs on a timer that has
+// already fired.
 func sleepCtx(ctx context.Context, d time.Duration) bool {
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
+	t, cancel := context.WithTimeout(ctx, d)
+	defer cancel()
+	<-t.Done()
+	return ctx.Err() == nil
+}
+
+// waitFor blocks until done is done or ctx is, and reports whether done is.
+// No select, see sleepCtx.
+func waitFor(ctx context.Context, done context.Context) bool {
+	either, stop := context.WithCancel(ctx)
+	unhook := context.AfterFunc(done, stop)
+	<-either.Done()
+	unhook()
+	stop()
+	return done.Err() != nil
 }
 
 // begin and end count the requests in the next handler. The first one
@@ -561,17 +576,16 @@ func (m *Murmel) poll(ctx context.Context) (string, error) {
 		}
 		if c := m.call; c != nil {
 			m.mu.Unlock()
-			select {
-			case <-ctx.Done():
+			if !waitFor(ctx, c.done) {
 				return "", ctx.Err()
-			case <-c.done:
 			}
 			if c.abandoned {
 				continue
 			}
 			return c.status, c.err
 		}
-		c := &wakeCall{done: make(chan struct{})}
+		c := &wakeCall{}
+		c.done, c.finish = context.WithCancel(context.Background())
 		m.call = c
 		m.mu.Unlock()
 
@@ -597,7 +611,7 @@ func (m *Murmel) poll(ctx context.Context) (string, error) {
 			}
 		}
 		m.mu.Unlock()
-		close(c.done)
+		c.finish()
 		if logLine != "" {
 			m.logger.Print(logLine)
 		}
@@ -686,14 +700,9 @@ func (m *Murmel) waitReady(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, m.blockTimeout)
 	defer cancel()
 
-	ticker := time.NewTicker(m.pollEvery)
-	defer ticker.Stop()
-
 	for {
-		select {
-		case <-ctx.Done():
+		if !sleepCtx(ctx, m.pollEvery) {
 			return false
-		case <-ticker.C:
 		}
 		// Errors are logged in poll. Keep waiting: the target may well be
 		// starting, and passing the request on now would only get it
